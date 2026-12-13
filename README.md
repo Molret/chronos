@@ -19,7 +19,7 @@ chronos build
 Install the skill so any agent (Claude Code, Codex, Cursor, …) knows how to use chronos:
 
 ```bash
-npx skills add Molret/chronos -y
+npx -y skills add Molret/chronos
 ```
 
 ## Usage
