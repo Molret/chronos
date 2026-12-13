@@ -1,0 +1,326 @@
+#!/usr/local/lib/chronos/chronos-py
+"""chronos-agent: runs inside the sandbox. Owns the virtual clock and the cron runner.
+
+The clock is a single offset (in seconds) stored in /chronos/clock as "+N".
+libfaketime is preloaded globally (/etc/ld.so.preload) and re-reads that file on
+every time call, so every process in the sandbox sees real_time + offset, live.
+
+Cron jobs live in /etc/chronos/crontab (standard 5-field syntax). The agent keeps
+track of the last virtual minute it processed. Whenever the clock moves forward
+(either naturally or through `advance`), every minute in between is processed in
+order, and the clock is pinned to that minute while its jobs run. That is what
+makes "advance 1d" run a */15 job exactly 96 times.
+"""
+import fcntl
+import math
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+CLOCK = "/chronos/clock"
+STATE = "/chronos/last_minute"
+LOCK = "/chronos/lock"
+CRONTAB = "/etc/chronos/crontab"
+LOG = "/var/log/chronos/jobs.log"
+JOB_TIMEOUT = int(os.environ.get("CHRONOS_JOB_TIMEOUT", "300"))
+
+MACROS = {
+    "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+}
+
+
+# ---------- clock ----------
+
+def read_offset() -> int:
+    try:
+        with open(CLOCK) as f:
+            return int(f.read().strip().lstrip("+") or 0)
+    except FileNotFoundError:
+        return 0
+
+
+def write_offset(offset: int) -> None:
+    tmp = CLOCK + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{'+' if offset >= 0 else ''}{offset}\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CLOCK)
+
+
+def real_now() -> float:
+    # The agent runs on a renamed interpreter listed in FAKETIME_SKIP_CMDS, so its
+    # own clock is real. Fallback for runs outside the image: undo the offset.
+    if os.path.basename(sys.executable) == "chronos-py":
+        return time.time()
+    return time.time() - read_offset()
+
+
+def virtual_now() -> float:
+    return real_now() + read_offset()
+
+
+def set_virtual(ts: float) -> None:
+    write_offset(math.ceil(ts - real_now()))
+
+
+def fmt(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+# ---------- cron parsing ----------
+
+def parse_field(field: str, lo: int, hi: int) -> set:
+    out = set()
+    for part in field.split(","):
+        step = 1
+        if "/" in part:
+            part, s = part.split("/", 1)
+            step = int(s)
+        if part == "*":
+            a, b = lo, hi
+        elif "-" in part:
+            a, b = (int(x) for x in part.split("-", 1))
+        else:
+            a = int(part)
+            b = hi if step != 1 else a
+        out.update(range(a, b + 1, step))
+    return out
+
+
+def load_jobs():
+    jobs = []
+    try:
+        lines = open(CRONTAB).read().splitlines()
+    except FileNotFoundError:
+        return jobs
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#") or re.match(r"^\w+=", line):
+            continue
+        if line.startswith("@"):
+            macro, _, cmd = line.partition(" ")
+            spec = MACROS.get(macro)
+            if not spec:
+                continue
+            fields = spec.split()
+        else:
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            fields, cmd = parts[:5], parts[5]
+        dow_raw = fields[4]
+        dow = {d % 7 for d in parse_field(dow_raw, 0, 7)}
+        jobs.append({
+            "id": n,
+            "cmd": cmd.strip(),
+            "min": parse_field(fields[0], 0, 59),
+            "hour": parse_field(fields[1], 0, 23),
+            "dom": parse_field(fields[2], 1, 31),
+            "mon": parse_field(fields[3], 1, 12),
+            "dow": dow,
+            "dom_star": fields[2] == "*",
+            "dow_star": dow_raw == "*",
+        })
+    return jobs
+
+
+def due(job, dt: datetime) -> bool:
+    if dt.minute not in job["min"] or dt.hour not in job["hour"] or dt.month not in job["mon"]:
+        return False
+    dom_ok = dt.day in job["dom"]
+    dow_ok = (dt.isoweekday() % 7) in job["dow"]
+    if job["dom_star"] or job["dow_star"]:
+        return dom_ok and dow_ok
+    return dom_ok or dow_ok  # classic cron: either restricted field may match
+
+
+# ---------- runner ----------
+
+def log(line: str) -> None:
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def nap(seconds: float) -> None:
+    # libfaketime breaks time.sleep() in skipped processes (EINVAL); select() is safe.
+    select.select([], [], [], seconds)
+
+
+class _Timeout(Exception):
+    pass
+
+
+def _on_alarm(signum, frame):
+    raise _Timeout()
+
+
+def run_job(job, minute_ts: int) -> None:
+    # Timeouts use SIGALRM (real time), not subprocess's timeout (which sleeps).
+    started = time.monotonic()
+    p = subprocess.Popen(["/bin/sh", "-c", job["cmd"]], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(JOB_TIMEOUT)
+    try:
+        out, _ = p.communicate()
+        code = p.returncode
+    except _Timeout:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+        code = "timeout"
+    finally:
+        signal.alarm(0)
+    took = time.monotonic() - started
+    log(f"[{fmt(minute_ts)}] job#{job['id']} exit={code} {took:.2f}s :: {job['cmd']}")
+    for l in (out or "").rstrip().splitlines():
+        log(f"    {l}")
+
+
+def read_last() -> int:
+    try:
+        return int(open(STATE).read().strip())
+    except (FileNotFoundError, ValueError):
+        return int(virtual_now() // 60)
+
+
+def write_last(m: int) -> None:
+    with open(STATE, "w") as f:
+        f.write(f"{m}\n")
+
+
+def with_lock(fn):
+    os.makedirs("/chronos", exist_ok=True)
+    with open(LOCK, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        return fn()
+
+
+def process_until(target_ts: float) -> int:
+    """Run every due job for each minute in (last, target], pinning the clock to
+    each minute while its jobs run. Leaves the clock at target_ts. Returns runs."""
+    jobs = load_jobs()
+    last = read_last()
+    end = int(target_ts // 60)
+    runs = 0
+    for m in range(last + 1, end + 1):
+        dt = datetime.fromtimestamp(m * 60, timezone.utc)
+        todo = [j for j in jobs if due(j, dt)]
+        if todo:
+            set_virtual(m * 60)
+            for j in todo:
+                run_job(j, m * 60)
+                runs += 1
+        write_last(m)
+    set_virtual(target_ts)
+    return runs
+
+
+# ---------- commands ----------
+
+DUR = re.compile(r"(\d+)\s*(w|d|h|m|s)")
+UNIT = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def parse_duration(s: str) -> int:
+    s = s.strip().lower()
+    if s.isdigit():
+        return int(s)
+    total, pos = 0, 0
+    for mt in DUR.finditer(s):
+        if mt.start() != pos:
+            break
+        total += int(mt.group(1)) * UNIT[mt.group(2)]
+        pos = mt.end()
+    if pos != len(s) or total == 0:
+        sys.exit(f"chronos: bad duration '{s}' (use e.g. 90s, 15m, 24h, 7d, 1d12h)")
+    return total
+
+
+def parse_date(s: str) -> float:
+    for f in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s.rstrip("Z"), f).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            pass
+    sys.exit(f"chronos: bad date '{s}' (use 'YYYY-MM-DD HH:MM:SS', UTC)")
+
+
+def cmd_now():
+    print(fmt(virtual_now()))
+    print(f"offset: {read_offset():+d}s")
+
+
+def jump(ts: float, label: str):
+    """Move the clock without running the minutes in between."""
+    def go():
+        set_virtual(ts)
+        write_last(int(ts // 60))
+        log(f"[{fmt(ts)}] clock {label} (skipped jobs in between)")
+    with_lock(go)
+    print(fmt(ts))
+
+
+def cmd_advance(dur: str, skip: bool):
+    target = virtual_now() + parse_duration(dur)
+    if skip:
+        return jump(target, f"jumped +{dur}")
+    t0 = time.monotonic()
+    runs = with_lock(lambda: process_until(target))
+    print(f"{fmt(target)}  ({runs} job runs, {time.monotonic() - t0:.1f}s real)")
+
+
+def natural_tick():
+    """Run crons for minutes reached by time passing on its own. A bigger gap means
+    someone moved the clock directly (not via `advance`): record it, don't replay it."""
+    now = virtual_now()
+    last = read_last()
+    gap = int(now // 60) - last
+    if gap < 0 or gap > 2:
+        write_last(int(now // 60))
+        log(f"[{fmt(now)}] clock moved outside chronos ({gap:+d} min), not replayed")
+        return
+    process_until(now)
+
+
+def cmd_daemon():
+    while True:
+        try:
+            with_lock(natural_tick)
+        except Exception as e:  # keep the sandbox alive no matter what
+            log(f"[agent] error: {e}")
+        nap(1)
+
+
+def main(argv):
+    if not argv:
+        sys.exit(__doc__)
+    c, rest = argv[0], argv[1:]
+    if c == "now":
+        cmd_now()
+    elif c == "set" and rest:
+        jump(parse_date(" ".join(rest)), "set")
+    elif c == "advance" and rest:
+        cmd_advance(rest[0], "--skip" in rest)
+    elif c == "rewind" and rest:
+        jump(virtual_now() - parse_duration(rest[0]), f"rewound -{rest[0]}")
+    elif c == "reset":
+        jump(real_now(), "reset to real time")
+    elif c == "jobs":
+        for j in load_jobs():
+            print(f"job#{j['id']}: {j['cmd']}")
+    elif c == "daemon":
+        cmd_daemon()
+    else:
+        sys.exit(f"chronos-agent: unknown command '{' '.join(argv)}'")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
