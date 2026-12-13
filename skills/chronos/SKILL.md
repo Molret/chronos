@@ -39,7 +39,7 @@ chronos time exp advance 7d --stop-on-error     # exit code 3 = a job failed; th
 chronos inspect exp --json                      # time, jobs with next run, services, run counts
 chronos logs exp --summary                      # runs per exit code
 chronos logs exp --json                         # one JSON object per run: at, started, job, cmd, exit, seconds, output
-chronos logs exp --since 6h --job 1 --json      # narrow it down
+chronos logs exp --since 6h --job 2 --json      # narrow it down (job ids come from `cron ls`)
 chronos exec exp -- <query the resulting state>
 chronos destroy exp                             # always clean up
 ```

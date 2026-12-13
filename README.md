@@ -45,7 +45,7 @@ chronos time dev advance 7d --until "test -f /work/done"
 chronos logs dev --summary                    # runs per exit code
 chronos logs dev --failed                     # failures only
 chronos logs dev --json                       # one JSON object per run
-chronos logs dev --since 6h --job 1           # filter by virtual time and job
+chronos logs dev --since 6h --job 2           # filter by virtual time and job (ids from `cron ls`)
 chronos logs dev --service pg                 # a service's own output
 chronos inspect dev --json                    # time, jobs with next run, services, run counts
 
