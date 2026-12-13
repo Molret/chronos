@@ -36,12 +36,13 @@ chronos time exp set "2027-01-01 00:00:00"      # UTC; set it right before the s
 chronos snapshot exp baseline                   # files, crons, services and the exact time
 chronos time exp advance 7d --dry-run           # how many runs: estimate the real cost first
 chronos time exp advance 7d --stop-on-error     # exit code 3 = a job failed; the clock stays there
+                                                # add --frozen when results must be identical across runs
 chronos inspect exp --json                      # time, jobs with next run, services, run counts
 chronos logs exp --summary                      # runs per exit code
 chronos logs exp --json                         # one JSON object per run: at, started, job, cmd, exit, seconds, output
 chronos logs exp --since 6h --job 2 --json      # narrow it down (job ids come from `cron ls`)
 chronos exec exp -- <query the resulting state>
-chronos destroy exp                             # always clean up
+chronos destroy exp                             # always clean up (also deletes its snapshots)
 ```
 
 ## Comparing a fix against the original
@@ -57,6 +58,8 @@ chronos logs exp --summary; chronos logs exp-fix --summary
 chronos exec exp -- <query>; chronos exec exp-fix -- <same query>
 chronos destroy exp-fix
 ```
+
+Within one comparison, both sandboxes start from the same snapshot. If you need the same numbers when you rerun the whole experiment later, advance with `--frozen`: without it, a job's `now()` drifts a few milliseconds with real time, which can move an event across a minute boundary. In `--frozen` mode jobs must not sleep (the clock doesn't move while they run).
 
 Mounted folders are shared between forks. Apply the fix inside the sandbox (or copy the project into it) instead of editing the shared mount.
 
@@ -94,7 +97,7 @@ Then check how the system recovered: `logs --summary`, `logs --since`, and the s
 | `chronos exec <n> -- <cmd>` | Run a command inside; returns its exit code |
 | `chronos time <n> now [--json]` | Current virtual time |
 | `chronos time <n> set "<YYYY-MM-DD HH:MM:SS>"` | Jump to a date, without running crons in between |
-| `chronos time <n> advance <dur> [--dry-run] [--stop-on-error] [--until "<cmd>"] [--skip]` | Move forward running every due cron minute (`90s`, `15m`, `24h`, `7d`, `1d12h`) |
+| `chronos time <n> advance <dur> [--dry-run] [--frozen] [--stop-on-error] [--until "<cmd>"] [--skip]` | Move forward running every due cron minute (`90s`, `15m`, `24h`, `7d`, `1d12h`) |
 | `chronos time <n> rewind <dur>` / `reset` | Move back, or return to real time |
 | `chronos cron <n> add "<5-field spec> <cmd>"` | Add a job; `@daily` and `@hourly` work |
 | `chronos cron <n> ls` / `next [n]` / `remove <id>` / `validate` / `clear` | Manage jobs (ids come from `ls`) |
@@ -105,7 +108,8 @@ Then check how the system recovered: `logs --summary`, `logs --since`, and the s
 | `chronos inspect <n> [--json]` | Time, jobs with next run, services, run counts |
 | `chronos snapshot <n> <tag>` / `restore <n> <tag>` | Save, or safely go back to, files, crons, services and the exact time |
 | `chronos snapshots <n> [rm <tag>]` | List or delete snapshots |
-| `chronos destroy <n>` | Delete the sandbox (snapshots stay) |
+| `chronos destroy <n> [--keep-snapshots]` | Delete the sandbox and its snapshots |
+| `chronos gc` | Remove snapshots and containers left behind by deleted sandboxes |
 
 ## Rules
 
@@ -121,4 +125,5 @@ Then check how the system recovered: `logs --summary`, `logs --since`, and the s
 - **Report evidence, not guesses.**
   - Report the simulated span, the number of runs and the failures (`logs --summary` / `--json`), and the state you queried at the end.
   - Say if any run was `late`.
-- **Clean up:** `chronos destroy` every sandbox you created, and `chronos snapshots <n> rm <tag>` the snapshots you don't need, unless the user asked to keep them.
+- **Clean up:** `chronos destroy` every sandbox you created (it deletes its snapshots too; snapshots are hundreds of MB each) unless the user asked to keep them.
+- **If `create`, `restore` or `fork` reports "did not boot",** include its diagnostic output in your report: container state, agent log and processes.

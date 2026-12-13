@@ -24,7 +24,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 CLOCK = "/chronos/clock"
 STATE = "/chronos/last_minute"
@@ -56,20 +56,53 @@ def die(msg: str, code: int = 1):
 
 # ---------- clock ----------
 
-def read_offset() -> int:
+def read_offset() -> float:
+    """Seconds between virtual and real time. The clock file holds either a running
+    offset ("+123.456789") or a frozen absolute time ("2027-01-01 00:00:00")."""
     try:
         with open(CLOCK) as f:
-            return int(f.read().strip().lstrip("+") or 0)
-    except (FileNotFoundError, ValueError):
-        return 0
+            raw = f.read().strip()
+    except FileNotFoundError:
+        return 0.0
+    if raw[:1] in "+-":
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
+    try:  # frozen: express it as the offset it has right now
+        ts = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        return ts - _real_time()
+    except ValueError:
+        return 0.0
 
 
-def write_offset(offset: int) -> None:
+def _write_clock(text: str) -> None:
     tmp = CLOCK + ".tmp"
     with open(tmp, "w") as f:
-        f.write(f"{'+' if offset >= 0 else ''}{offset}\n")
+        f.write(text + "\n")
     os.chmod(tmp, 0o644)
     os.replace(tmp, CLOCK)  # atomic: readers never see a half-written file
+
+
+def write_offset(offset: float) -> None:
+    # Microsecond precision: a pinned minute lands on :00.000, not anywhere in :00.xxx.
+    _write_clock(f"{offset:+.6f}")
+
+
+def freeze_at(ts: int) -> None:
+    """Stop the clock at ts (whole seconds) for every process until it's moved again."""
+    _write_clock(datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def is_frozen() -> bool:
+    try:
+        return open(CLOCK).read()[:1] not in "+-"
+    except FileNotFoundError:
+        return False
+
+
+def _real_time() -> float:
+    return time.time()
 
 
 def real_now() -> float:
@@ -78,12 +111,27 @@ def real_now() -> float:
     return time.time() - read_offset()  # fallback outside the image
 
 
+def frozen_at():
+    """The frozen instant, or None if the clock is running."""
+    try:
+        raw = open(CLOCK).read().strip()
+    except FileNotFoundError:
+        return None
+    if raw[:1] in "+-":
+        return None
+    try:
+        return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
 def virtual_now() -> float:
-    return real_now() + read_offset()
+    f = frozen_at()
+    return f if f is not None else real_now() + read_offset()
 
 
 def set_virtual(ts: float) -> None:
-    write_offset(math.ceil(ts - real_now()))
+    write_offset(ts - real_now())
 
 
 def move_forward_to(ts: float) -> None:
@@ -360,9 +408,11 @@ def write_last(m: int) -> None:
     atomic_write(STATE, f"{m}\n")
 
 
-def process_until(target_ts: float, stop_on_error=False, until=None):
+def process_until(target_ts: float, stop_on_error=False, until=None, frozen=False):
     """Run every due job for each minute in (last, target], in order. Must hold the lock.
     Returns (runs, reason) where reason is "done", "error" or "until"."""
+    if is_frozen():  # left frozen by an interrupted --frozen advance
+        set_virtual(virtual_now())
     jobs = load_jobs()
     last = read_last()
     end = int(target_ts // 60)
@@ -374,12 +424,21 @@ def process_until(target_ts: float, stop_on_error=False, until=None):
         todo = [j for j in jobs if due(j, dt)]
         if not todo:
             continue
-        move_forward_to(m * 60)
+        if frozen:
+            # Every process sees exactly the same instant while this minute's jobs run.
+            pin = max(m * 60, math.ceil(virtual_now()))
+            freeze_at(pin)
+        else:
+            move_forward_to(m * 60)
         failed = False
-        for j in todo:
-            code = run_job(j, m * 60)
-            runs += 1
-            failed = failed or code != 0
+        try:
+            for j in todo:
+                code = run_job(j, m * 60)
+                runs += 1
+                failed = failed or code != 0
+        finally:
+            if frozen:
+                set_virtual(pin)  # resume ticking from the frozen instant
         write_last(m)
         if stop_on_error and failed:
             return runs, "error"
@@ -423,11 +482,11 @@ def parse_date(s: str) -> float:
 def cmd_now(as_json=False):
     v = virtual_now()
     if as_json:
-        print(json.dumps({"virtual": iso(v), "offset_seconds": read_offset(),
+        print(json.dumps({"virtual": iso(v), "offset_seconds": round(read_offset(), 6), "frozen": is_frozen(),
                           "last_processed_minute": iso(read_last() * 60)}))
     else:
         print(fmt(v))
-        print(f"offset: {read_offset():+d}s")
+        print(f"offset: {read_offset():+.3f}s" + ("  (frozen)" if is_frozen() else ""))
 
 
 def _jump(ts_fn, label):
@@ -442,7 +501,7 @@ def _jump(ts_fn, label):
 
 
 def cmd_advance(args):
-    dur, skip, stop, until, dry = None, False, False, None, False
+    dur, skip, stop, until, dry, frozen = None, False, False, None, False, False
     i = 0
     while i < len(args):
         a = args[i]
@@ -452,6 +511,8 @@ def cmd_advance(args):
             stop = True
         elif a == "--dry-run":
             dry = True
+        elif a == "--frozen":
+            frozen = True
         elif a == "--until":
             i += 1
             if i >= len(args):
@@ -463,7 +524,7 @@ def cmd_advance(args):
             die(f"unexpected argument '{a}'")
         i += 1
     if dur is None:
-        die("usage: advance <duration> [--dry-run] [--skip] [--stop-on-error] [--until '<cmd>']")
+        die("usage: advance <duration> [--dry-run] [--frozen] [--skip] [--stop-on-error] [--until '<cmd>']")
     secs = parse_duration(dur)
     if dry:
         now = virtual_now()
@@ -480,7 +541,7 @@ def cmd_advance(args):
         return _jump(lambda: virtual_now() + secs, f"jumped +{dur}")
     t0 = time.monotonic()
     # The target is computed inside the lock, so concurrent advances add up.
-    runs, reason = with_lock(lambda: process_until(virtual_now() + secs, stop, until))
+    runs, reason = with_lock(lambda: process_until(virtual_now() + secs, stop, until, frozen))
     msg = {"done": "", "error": "  STOPPED: a job failed",
            "until": "  STOPPED: --until condition met"}[reason]
     print(f"{fmt(virtual_now())}  ({runs} job runs, {time.monotonic() - t0:.1f}s real){msg}")
@@ -527,22 +588,40 @@ def cmd_unmark_snapshot():
         pass
 
 
+def boot_say(msg: str) -> None:
+    print(f"boot: {msg}", flush=True)  # stdout goes to /var/log/chronos/agent.log
+
+
 def cmd_boot():
-    """Container start: restore the snapshot time first, then start services."""
+    """Container start: restore the snapshot time first, then launch services.
+    `booted` is written once the clock is right; service readiness is checked
+    separately (services-wait), with its own timeout and error message."""
+    boot_say("start")
     if not os.path.exists(CLOCK):
         write_offset(0)
+    if is_frozen():
+        set_virtual(virtual_now())
+        boot_say("clock was frozen (interrupted --frozen advance): resumed")
     if os.path.exists(RESTORE_PENDING):
         try:
             ts = float(open(SNAP_AT).read().strip())
             set_virtual(ts)
             write_last(int(ts // 60))
             log(f"[{fmt(ts)}] clock restored to snapshot time")
-        except (FileNotFoundError, ValueError):
-            pass
+            boot_say(f"clock restored to {fmt(ts)}")
+        except (FileNotFoundError, ValueError) as e:
+            boot_say(f"could not restore the snapshot time: {e}")
         cmd_unmark_snapshot()
-    cmd_services_start()
     os.makedirs(os.path.dirname(BOOTED), exist_ok=True)
     open(BOOTED, "w").close()
+    boot_say("clock ready")
+    for name, start, _ in load_services():
+        boot_say(f"starting service {name}")
+        try:
+            start_service(name, start)
+        except Exception as e:
+            boot_say(f"service {name} failed to launch: {e}")
+    boot_say("done")
 
 
 # ---------- services ----------
@@ -739,7 +818,8 @@ def cmd_inspect(as_json):
     data = {
         "version": VERSION,
         "virtual_time": iso(now),
-        "offset_seconds": read_offset(),
+        "offset_seconds": round(read_offset(), 6),
+        "frozen": is_frozen(),
         "last_processed_minute": iso(read_last() * 60),
         "jobs": [{"id": j["id"], "cmd": j["cmd"],
                   "next": iso(nxt[j["id"]]) if j["id"] in nxt else None} for j in jobs],
@@ -749,7 +829,7 @@ def cmd_inspect(as_json):
     if as_json:
         print(json.dumps(data, indent=2))
         return
-    print(f"chronos {VERSION}  virtual time {fmt(now)}  (offset {read_offset():+d}s)")
+    print(f"chronos {VERSION}  virtual time {fmt(now)}  (offset {read_offset():+.3f}s)")
     print(f"runs: {data['runs']['total']}  " + "  ".join(f"exit={k}: {v}" for k, v in sorted(counts.items())))
     for j in data["jobs"]:
         print(f"job#{j['id']}  next {j['next'] or '-'}  :: {j['cmd']}")

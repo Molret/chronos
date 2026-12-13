@@ -37,6 +37,7 @@ chronos cron dev next 5                       # upcoming runs
 
 chronos time dev set "2027-01-01 00:00:00"    # UTC
 chronos time dev advance 30d --dry-run        # what would run, without running it
+chronos time dev advance 7d --frozen          # clock stopped during each minute's jobs: reproducible
 chronos snapshot dev baseline                 # files, crons, services and the exact time
 chronos time dev advance 7d                   # runs every cron minute in between
 chronos time dev advance 30d --stop-on-error  # stop at the first failing minute (exit code 3)
@@ -54,7 +55,8 @@ chronos service dev start pg                  # ...and recovery (waits for --rea
 
 chronos fork dev baseline dev-fix             # second sandbox from the same snapshot
 chronos restore dev baseline                  # keeps the current sandbox if anything fails
-chronos destroy dev
+chronos destroy dev                           # also deletes its snapshots (--keep-snapshots to keep them)
+chronos gc                                    # leftover snapshots and containers
 ```
 
 `chronos help` lists everything: `create --offline`, `cron remove|validate`, `snapshots rm`, `time now --json`, `version` and the rest.
@@ -75,6 +77,8 @@ chronos logs dev --summary
 
 - **Clock:** libfaketime is loaded into every process (`/etc/ld.so.preload`) and reads an offset from `/chronos/clock` on every call. Change the offset and every process sees it immediately, including ones that are already running.
 - **Crons:** `chronos-agent` reads `/etc/chronos/crontab` (standard syntax, including `@daily` and `@hourly`). `advance` walks through each minute in order, moves the clock to each minute that has due jobs and runs them. That's why `advance 1d` runs a `*/15` job exactly 96 times, where a regular cron would run it once after a big jump.
+- **Precise minutes.** The offset is stored with microsecond precision, so each minute's jobs start at `:00.0`.
+- **`--frozen`** stops the clock for every process while each minute's jobs run, so two runs of the same experiment see exactly the same times. Jobs must not sleep or wait on timeouts in this mode (the clock doesn't move); the per-job timeout still applies.
 - **The clock never moves backwards during `advance`.** If a job runs past the next scheduled minute, the next jobs run late, at the current time, and the log marks them `late`.
 - **Concurrent commands are serialized.** Two agents advancing 1h at the same time end up 2h later, with no run done twice.
 - **Without `advance`:** the clock keeps ticking on its own and crons fire in real time. If someone edits `/chronos/clock` by hand, the jump is logged but not replayed.
@@ -90,7 +94,7 @@ chronos logs dev --summary
 - **`--until` is checked after each minute that had runs,** not every minute.
 - **Static binaries** (Go, musl/Alpine) don't see the virtual clock. That's why the image is Debian.
 - **External APIs** live in real time (tokens, rate limits). Mock them if they matter.
-- **Jobs run one after another** during `advance`. If a real job takes 5 s, 96 runs take about 8 minutes. Timeouts, set with `-e` on `create`: `CHRONOS_JOB_TIMEOUT` per job (300 s), `CHRONOS_READY_TIMEOUT` for services (120 s), `CHRONOS_CHECK_TIMEOUT` per check (10 s).
+- **Jobs run one after another** during `advance`. If a real job takes 5 s, 96 runs take about 8 minutes. Timeouts, set with `-e` on `create`: `CHRONOS_JOB_TIMEOUT` per job (300 s), `CHRONOS_READY_TIMEOUT` for services (120 s), `CHRONOS_CHECK_TIMEOUT` per check (10 s). On the host, `CHRONOS_BOOT_TIMEOUT` (120 s) bounds how long `create`/`restore`/`fork` wait for a sandbox to boot; if it doesn't, chronos prints the container state, its output, the agent log and the processes.
 - **The monotonic clock jumps too.** Moving forward fires pending timeouts, like waking a laptop from sleep. `rewind` moves it backwards, so prefer `restore` to go back in time.
 - **No exactly-once guarantee.** If chronos is killed in the middle of a minute, that minute's jobs may run again on the next `advance`.
 - **Editing `/chronos/clock` by hand:** write a temp file and `mv` it into place. A plain overwrite can be read half-written.
@@ -104,7 +108,7 @@ chronos logs dev --summary
 tests/run.sh
 ```
 
-Covers service stop/start/restart, `cron next`, `--dry-run`, `inspect` and log filters, plus the clock in new and running processes, cron replay, Python sleeps across jumps, job timeouts, Postgres as a service, a clock that never goes backwards, invalid crons, `--stop-on-error` and `--until`, leap years, a full simulated year, JSON logs, services booting at the restored time, forks, failed restores, `--offline` and concurrent advances.
+Covers precise minutes, `--frozen`, snapshot cleanup and `gc`, service stop/start/restart, `cron next`, `--dry-run`, `inspect` and log filters, plus the clock in new and running processes, cron replay, Python sleeps across jumps, job timeouts, Postgres as a service, a clock that never goes backwards, invalid crons, `--stop-on-error` and `--until`, leap years, a full simulated year, JSON logs, services booting at the restored time, forks, failed restores, `--offline` and concurrent advances.
 
 ## License
 

@@ -202,4 +202,27 @@ check "outage: request failed while down" "$($C logs $N --job 3 --since 3d --jso
 check "outage: service back afterwards" "$($C service $N status web)" "web: ready"
 check "service log has requests" "$([ "$($C logs $N --service web | grep -c 'GET /')" -ge 1 ] && echo yes || echo no)" "yes"
 
+echo "14. precise minutes, --frozen, and cleanup"
+$C destroy $N >/dev/null 2>&1; $C create $N >/dev/null
+$C cron $N add '* * * * * date -u +%S.%N | cut -c1-4 >> /tmp/precise' >/dev/null
+$C time $N set "2034-01-01 00:00:00" >/dev/null
+$C time $N advance 3m >/dev/null
+check "jobs start on :00.0" "$($C exec $N -- sh -c 'sort -u /tmp/precise')" "00.0"
+$C cron $N clear
+$C cron $N add '* * * * * a=$(date +%s.%N); python3 -c "sum(range(3000000))"; b=$(date +%s.%N); [ "$a" = "$b" ] && echo same >> /tmp/fz; date -u +%S.%N >> /tmp/fz2' >/dev/null
+$C time $N set "2034-01-02 00:00:00" >/dev/null
+$C time $N advance 3m --frozen >/dev/null
+check "frozen inside each job" "$($C exec $N -- sh -c 'wc -l < /tmp/fz')" "3"
+check "frozen exactly on the minute" "$($C exec $N -- sh -c 'sort -u /tmp/fz2')" "00.000000000"
+check "running again after --frozen" "$($C time $N now --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["frozen"])')" "False"
+$C snapshot $N one >/dev/null
+$C destroy $N >/dev/null
+check "destroy removes snapshots" "$(docker images "chronos-snap/$N" -q | wc -l | tr -d ' ')" "0"
+$C create $N >/dev/null
+$C snapshot $N two >/dev/null
+$C destroy $N --keep-snapshots >/dev/null
+check "--keep-snapshots keeps them" "$(docker images "chronos-snap/$N" -q | wc -l | tr -d ' ')" "1"
+$C gc >/dev/null
+check "gc removes orphaned snapshots" "$(docker images "chronos-snap/$N" -q | wc -l | tr -d ' ')" "0"
+
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

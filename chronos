@@ -3,7 +3,7 @@
 # Works with macOS's bash 3.2: no mapfile, no associative arrays.
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 IMAGE="${CHRONOS_IMAGE:-chronos:base}"
 REMOTE_IMAGE="ghcr.io/molret/chronos"
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
@@ -38,12 +38,32 @@ run_sandbox() {
   local n="$1" image="$2"; shift 2
   docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 \
     --tmpfs /run/chronos "$@" "$image" >/dev/null
-  local i=0
+  local deadline=$(( $(date +%s) + ${CHRONOS_BOOT_TIMEOUT:-120} )) state
   until docker exec "$(ctr "$n")" test -f /run/chronos/booted 2>/dev/null; do
-    i=$((i + 1)); [ $i -lt 300 ] || { echo "chronos: sandbox '$n' did not boot" >&2; return 1; }
-    sleep 0.1
+    state="$(docker inspect -f '{{.State.Status}}' "$(ctr "$n")" 2>/dev/null || echo missing)"
+    if [ "$state" != "running" ] && [ "$state" != "created" ]; then
+      boot_report "$n" "container is $state"; return 1
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      boot_report "$n" "no boot after ${CHRONOS_BOOT_TIMEOUT:-120}s"; return 1
+    fi
+    sleep 0.2
   done
   agent "$n" services-wait >/dev/null
+}
+
+# What went wrong when a sandbox doesn't boot.
+boot_report() {
+  local n="$1" why="$2" c; c="$(ctr "$1")"
+  echo "chronos: sandbox '$n' did not boot: $why" >&2
+  echo "--- container state" >&2
+  docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' "$c" >&2 2>/dev/null || true
+  echo "--- container output (last 20 lines)" >&2
+  docker logs --tail 20 "$c" >&2 2>&1 || true
+  echo "--- /var/log/chronos/agent.log (last 20 lines)" >&2
+  docker exec "$c" tail -n 20 /var/log/chronos/agent.log >&2 2>/dev/null || echo "(unavailable)" >&2
+  echo "--- processes" >&2
+  docker exec "$c" ps -eo pid,stat,etime,args >&2 2>/dev/null || echo "(unavailable)" >&2
 }
 
 # Warn when a bind mount comes up empty inside but isn't empty on the host
@@ -84,16 +104,19 @@ Sandboxes
   chronos ls
   chronos shell <name>
   chronos exec <name> -- <cmd...>        exit code is the command's
-  chronos destroy <name>
+  chronos destroy <name> [--keep-snapshots]   also deletes its snapshots by default
+  chronos gc                             remove leftover snapshots and containers
 
 Time (UTC)
   chronos time <name> now [--json]
   chronos time <name> set "2027-01-01 00:00:00"
-  chronos time <name> advance <dur> [--dry-run] [--stop-on-error] [--until "<cmd>"] [--skip]
+  chronos time <name> advance <dur> [--dry-run] [--frozen] [--stop-on-error] [--until "<cmd>"] [--skip]
                                          runs every cron minute in between (90s, 24h, 7d, 1d12h)
                                          --stop-on-error: stop at the first failing minute (exit 3)
                                          --until: stop once <cmd> succeeds (checked after runs)
                                          --dry-run: show what would run, run nothing
+                                         --frozen: clock stopped while each minute's jobs run
+                                           (bit-for-bit reproducible; jobs must not sleep)
                                          --skip: jump without running crons
   chronos time <name> rewind <dur> | reset
 
@@ -190,10 +213,31 @@ case "$cmd" in
     docker exec "$(ctr "$n")" "$@" ;;
 
   destroy)
-    need "${1:-}"
-    docker rm -f "$(ctr "$1")" >/dev/null 2>&1 || die "no sandbox '$1'"
-    rm -f "$(args_file "$1")"
-    echo "destroyed $1 (snapshots kept: chronos snapshots $1)" ;;
+    n="${1:-}"; need "$n"
+    docker rm -f "$(ctr "$n")" >/dev/null 2>&1 || die "no sandbox '$n'"
+    docker rm -f "$(ctr "$n")-previous" >/dev/null 2>&1 || true
+    rm -f "$(args_file "$n")"
+    if [ "${2:-}" = "--keep-snapshots" ]; then
+      echo "destroyed $n (snapshots kept: chronos snapshots $n)"
+    else
+      snaps="$(docker images "chronos-snap/$n" --format '{{.Repository}}:{{.Tag}}')"
+      [ -n "$snaps" ] && echo "$snaps" | xargs docker rmi >/dev/null 2>&1
+      echo "destroyed $n and its snapshots"
+    fi ;;
+
+  gc)
+    # Snapshots of sandboxes that no longer exist, and containers left by an interrupted restore.
+    removed=0
+    for repo in $(docker images --format '{{.Repository}}' | grep '^chronos-snap/' | sort -u); do
+      n="${repo#chronos-snap/}"
+      if ! exists "$n"; then
+        docker images "$repo" --format '{{.Repository}}:{{.Tag}}' | xargs docker rmi >/dev/null 2>&1 && removed=$((removed + 1))
+      fi
+    done
+    for c in $(docker ps -a --filter label=chronos=1 --format '{{.Names}}' | grep -- '-previous$' || true); do
+      docker rm -f "$c" >/dev/null && removed=$((removed + 1))
+    done
+    echo "gc: cleaned $removed item(s)" ;;
 
   inspect)
     n="${1:-}"; need "$n"; must_exist "$n"; shift
