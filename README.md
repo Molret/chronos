@@ -45,6 +45,8 @@ chronos destroy dev
 - **External APIs** live in real time (tokens, rate limits). Mock them if they matter.
 - **Jobs run one after another** during `advance`. If a real job takes 5 s, 96 runs take about 8 minutes. Per-job timeout: `-e CHRONOS_JOB_TIMEOUT=300` on `create` (default 300 s).
 - **The monotonic clock jumps too.** Moving forward fires pending timeouts, like waking a laptop from sleep. `rewind` moves it backwards, so prefer `restore` to go back in time.
+- **Editing `/chronos/clock` by hand:** write a temp file and `mv` it into place. A plain overwrite can be read half-written.
+- **libfaketime is built from a pinned upstream commit,** because the 0.9.10 package in Debian/Ubuntu breaks Python 3.11+ sleeps.
 - **Don't set `FAKETIME_DONT_FAKE_MONOTONIC`:** with it, Python 3.11+ `time.sleep` fails with EINVAL.
 
 ## Tests

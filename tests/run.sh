@@ -35,9 +35,10 @@ check "--skip ran no crons" "$($C exec $N -- sh -c 'wc -l < /tmp/ticks')" "96"
 
 echo "3b. Python sleeps and subprocess timeouts survive clock jumps"
 out=$($C exec $N -- python3 -c '
-import time,threading,subprocess
+import os,time,threading,subprocess
 def bump():
-  time.sleep(0.3); open("/chronos/clock","w").write("+99999999\n")
+  time.sleep(0.3)
+  open("/chronos/clock.tmp","w").write("+99999999\n"); os.replace("/chronos/clock.tmp","/chronos/clock")
 t=threading.Thread(target=bump); t.start(); time.sleep(1); t.join()
 subprocess.run(["sleep","0.2"], timeout=5); print("ok")' 2>&1 | tail -1)
 check "python sleep" "$out" "ok"
