@@ -1,9 +1,21 @@
 ARG BASE=debian:bookworm-slim
+
+# libfaketime from source: the 0.9.10 package in Debian/Ubuntu breaks Python 3.11+
+# time.sleep() (clock_nanosleep -> EINVAL). Fixed upstream, not yet released.
+FROM ${BASE} AS libfaketime
+ARG LIBFAKETIME_REF=8dafe09d0aa119fd34f3f2377b04e75643b9c370
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential git ca-certificates \
+ && git clone https://github.com/wolfcw/libfaketime /src \
+ && git -C /src checkout "$LIBFAKETIME_REF" \
+ && make -C /src/src PREFIX=/usr/local LIBDIRNAME=/lib/faketime \
+ && make -C /src/src PREFIX=/usr/local LIBDIRNAME=/lib/faketime install
+
 FROM ${BASE}
 
 # Debian (glibc), not Alpine: libfaketime does not work with musl or static binaries.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends faketime python3 procps ca-certificates curl git \
+ && apt-get install -y --no-install-recommends python3 procps ca-certificates curl git \
  && rm -rf /var/lib/apt/lists/*
 
 ENV TZ=UTC \
@@ -12,6 +24,7 @@ ENV TZ=UTC \
     FAKETIME_SKIP_CMDS=chronos-py
 # Do NOT set FAKETIME_DONT_FAKE_MONOTONIC: it makes every Python 3.11+ sleep fail with EINVAL.
 
+COPY --from=libfaketime /usr/local/lib/faketime /usr/local/lib/faketime
 COPY chronos-agent /usr/local/bin/chronos-agent
 COPY entrypoint.sh /usr/local/bin/chronos-entrypoint
 
@@ -21,8 +34,7 @@ RUN chmod +x /usr/local/bin/chronos-agent /usr/local/bin/chronos-entrypoint \
  && echo "+0" > /chronos/clock && chmod 644 /chronos/clock \
  && printf '# m h dom mon dow command   (times are virtual, UTC)\n' > /etc/chronos/crontab \
  && touch /var/log/chronos/jobs.log \
- && find /usr/lib -name libfaketime.so.1 | head -1 > /etc/ld.so.preload \
- && test -s /etc/ld.so.preload
+ && echo /usr/local/lib/faketime/libfaketime.so.1 > /etc/ld.so.preload
 
 WORKDIR /root
 ENTRYPOINT ["chronos-entrypoint"]
