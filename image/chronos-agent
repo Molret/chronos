@@ -24,7 +24,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 CLOCK = "/chronos/clock"
 STATE = "/chronos/last_minute"
@@ -306,6 +306,26 @@ def cmd_cron_validate() -> int:
     return 1 if bad else 0
 
 
+def upcoming(jobs, start_ts: float, end_ts: float, limit: int = 0):
+    """(minute_ts, job) pairs due in (start, end], in order. limit=0: no limit."""
+    out = []
+    for m in range(int(start_ts // 60) + 1, int(end_ts // 60) + 1):
+        dt = datetime.fromtimestamp(m * 60, timezone.utc)
+        for j in jobs:
+            if due(j, dt):
+                out.append((m * 60, j))
+                if limit and len(out) >= limit:
+                    return out
+    return out
+
+
+def cmd_cron_next(n: str):
+    count = int(n) if n.isdigit() else 10
+    now = virtual_now()
+    for ts, j in upcoming(load_jobs(), now, now + 366 * 86400, count):
+        print(f"{fmt(ts)}  job#{j['id']} :: {j['cmd']}")
+
+
 def cmd_jobs():
     for j in load_jobs():
         print(f"job#{j['id']}: {j['cmd']}")
@@ -422,7 +442,7 @@ def _jump(ts_fn, label):
 
 
 def cmd_advance(args):
-    dur, skip, stop, until = None, False, False, None
+    dur, skip, stop, until, dry = None, False, False, None, False
     i = 0
     while i < len(args):
         a = args[i]
@@ -430,6 +450,8 @@ def cmd_advance(args):
             skip = True
         elif a == "--stop-on-error":
             stop = True
+        elif a == "--dry-run":
+            dry = True
         elif a == "--until":
             i += 1
             if i >= len(args):
@@ -441,8 +463,19 @@ def cmd_advance(args):
             die(f"unexpected argument '{a}'")
         i += 1
     if dur is None:
-        die("usage: advance <duration> [--skip] [--stop-on-error] [--until '<cmd>']")
+        die("usage: advance <duration> [--dry-run] [--skip] [--stop-on-error] [--until '<cmd>']")
     secs = parse_duration(dur)
+    if dry:
+        now = virtual_now()
+        start = max(now, read_last() * 60)
+        runs = upcoming(load_jobs(), start, now + secs)
+        per = {}
+        for _, j in runs:
+            per.setdefault(j["id"], [j, 0])[1] += 1
+        print(f"dry run: {fmt(now)} -> {fmt(now + secs)}, {len(runs)} job runs (nothing executed)")
+        for jid, (j, c) in sorted(per.items()):
+            print(f"  job#{jid} x{c} :: {j['cmd']}")
+        return
     if skip:
         return _jump(lambda: virtual_now() + secs, f"jumped +{dur}")
     t0 = time.monotonic()
@@ -514,31 +547,104 @@ def cmd_boot():
 
 # ---------- services ----------
 
-def load_services():
+def load_services_full():
+    """[(name, start, ready, stop)]"""
     out = []
     try:
         for line in open(SERVICES).read().splitlines():
             if line.strip() and not line.startswith("#"):
-                name, start, ready = (line.split("\t") + ["", ""])[:3]
-                out.append((name, start, ready))
+                name, start, ready, stop = (line.split("\t") + ["", "", ""])[:4]
+                out.append((name, start, ready, stop))
     except FileNotFoundError:
         pass
     return out
 
 
+def load_services():
+    return [(n, st, r) for n, st, r, _ in load_services_full()]
+
+
+def get_service(name):
+    for s in load_services_full():
+        if s[0] == name:
+            return s
+    die(f"no service '{name}' (see: chronos service <name> ls)")
+
+
+def pid_file(name):
+    return f"/run/chronos/service-{name}.pid"
+
+
 def start_service(name, start):
+    os.makedirs("/run/chronos", exist_ok=True)
     logf = open(f"/var/log/chronos/service-{name}.log", "a")
-    subprocess.Popen(["/bin/sh", "-c", start], stdout=logf, stderr=subprocess.STDOUT,
-                     start_new_session=True)
+    p = subprocess.Popen(["/bin/sh", "-c", start], stdout=logf, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+    atomic_write(pid_file(name), f"{p.pid}\n")
+    log(f"[{fmt(virtual_now())}] service {name} started")
 
 
-def cmd_service_add(name, start, ready):
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def stop_service(name):
+    _, _, _, stop = get_service(name)
+    if stop:
+        code, out = run_cmd(stop, CHECK_TIMEOUT * 3)
+        if code != 0:
+            die(f"stop command for '{name}' failed (exit {code}): {out.strip()}")
+    else:
+        try:
+            pgid = int(open(pid_file(name)).read())
+        except (FileNotFoundError, ValueError):
+            pgid = 0
+        if pgid and group_alive(pgid):
+            os.killpg(pgid, signal.SIGTERM)
+            t0 = time.monotonic()
+            while group_alive(pgid) and time.monotonic() - t0 < 10:
+                nap(0.2)
+            if group_alive(pgid):
+                os.killpg(pgid, signal.SIGKILL)
+    log(f"[{fmt(virtual_now())}] service {name} stopped")
+
+
+def service_status(name):
+    """"ready", "not ready" (has --ready, failing) or "running"/"stopped" (no --ready)."""
+    _, _, ready, _ = get_service(name)
+    if ready:
+        return "ready" if run_cmd(ready, CHECK_TIMEOUT, capture=False)[0] == 0 else "not ready"
+    try:
+        return "running" if group_alive(int(open(pid_file(name)).read())) else "stopped"
+    except (FileNotFoundError, ValueError):
+        return "stopped"
+
+
+def cmd_service(action, name):
+    if action == "stop":
+        stop_service(name)
+    elif action == "start":
+        start_service(name, get_service(name)[1])
+        cmd_services_wait(only=name)
+    elif action == "restart":
+        stop_service(name)
+        start_service(name, get_service(name)[1])
+        cmd_services_wait(only=name)
+    elif action == "status":
+        print(f"{name}: {service_status(name)}")
+
+
+def cmd_service_add(name, start, ready, stop=""):
     if not re.match(r"^[A-Za-z0-9_.-]+$", name):
         die("service names may only use letters, digits, '.', '_' and '-'")
     if any(n == name for n, _, _ in load_services()):
         die(f"service '{name}' already exists")
     with open(SERVICES, "a") as f:
-        f.write(f"{name}\t{start}\t{ready}\n")
+        f.write(f"{name}\t{start}\t{ready}\t{stop}\n")
     start_service(name, start)
 
 
@@ -547,8 +653,8 @@ def cmd_services_start():
         start_service(name, start)
 
 
-def cmd_services_wait():
-    pending = [(n, r) for n, _, r in load_services() if r]
+def cmd_services_wait(only=None):
+    pending = [(n, r) for n, _, r in load_services() if r and (only is None or n == only)]
     t0 = time.monotonic()
     while True:
         # Each check has its own timeout, so a hanging check can't block forever.
@@ -559,7 +665,8 @@ def cmd_services_wait():
             die("services not ready after %ss: %s" % (READY_TIMEOUT, ", ".join(n for n, _ in pending)))
         nap(0.5)
     for n, _, _ in load_services():
-        print(f"service {n}: ready")
+        if only is None or n == only:
+            print(f"service {n}: ready")
 
 
 # ---------- logs ----------
@@ -584,6 +691,70 @@ def cmd_summary(failed_only: bool):
         print("\n".join(show[-200:]))
     total = sum(counts.values())
     print(f"runs: {total}  " + "  ".join(f"exit={k}: {v}" for k, v in sorted(counts.items())))
+
+
+def read_runs():
+    try:
+        return [json.loads(l) for l in open(JSONL) if l.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def cmd_logs_query(args):
+    since, job, as_json = None, None, False
+    i = 0
+    while i < len(args):
+        if args[i] == "--since" and i + 1 < len(args):
+            since = virtual_now() - parse_duration(args[i + 1]); i += 1
+        elif args[i] == "--job" and i + 1 < len(args):
+            job = int(args[i + 1]) if args[i + 1].isdigit() else die("--job needs a number"); i += 1
+        elif args[i] == "--json":
+            as_json = True
+        else:
+            die(f"unknown logs option '{args[i]}'")
+        i += 1
+    for r in read_runs():
+        at = datetime.strptime(r["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        if (since is not None and at < since) or (job is not None and r["job"] != job):
+            continue
+        if as_json:
+            print(json.dumps(r))
+        else:
+            print(f"[{fmt(at)}] job#{r['job']} exit={r['exit']} {r['seconds']:.2f}s :: {r['cmd']}")
+            for l in (r.get("output") or "").splitlines():
+                print(f"    {l}")
+
+
+def cmd_inspect(as_json):
+    now = virtual_now()
+    jobs = load_jobs()
+    nxt = {}
+    for ts, j in upcoming(jobs, now, now + 366 * 86400):
+        nxt.setdefault(j["id"], ts)
+        if len(nxt) == len(jobs):
+            break
+    counts = {}
+    for r in read_runs():
+        counts[str(r["exit"])] = counts.get(str(r["exit"]), 0) + 1
+    data = {
+        "version": VERSION,
+        "virtual_time": iso(now),
+        "offset_seconds": read_offset(),
+        "last_processed_minute": iso(read_last() * 60),
+        "jobs": [{"id": j["id"], "cmd": j["cmd"],
+                  "next": iso(nxt[j["id"]]) if j["id"] in nxt else None} for j in jobs],
+        "services": [{"name": n, "status": service_status(n)} for n, _, _ in load_services()],
+        "runs": {"total": sum(counts.values()), "by_exit": counts},
+    }
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    print(f"chronos {VERSION}  virtual time {fmt(now)}  (offset {read_offset():+d}s)")
+    print(f"runs: {data['runs']['total']}  " + "  ".join(f"exit={k}: {v}" for k, v in sorted(counts.items())))
+    for j in data["jobs"]:
+        print(f"job#{j['id']}  next {j['next'] or '-'}  :: {j['cmd']}")
+    for sv in data["services"]:
+        print(f"service {sv['name']}: {sv['status']}")
 
 
 def cmd_logs_json():
@@ -626,7 +797,16 @@ def main(argv):
     elif c == "boot":
         cmd_boot()
     elif c == "service-add" and len(rest) >= 2:
-        cmd_service_add(rest[0], rest[1], rest[2] if len(rest) > 2 else "")
+        cmd_service_add(rest[0], rest[1], rest[2] if len(rest) > 2 else "",
+                        rest[3] if len(rest) > 3 else "")
+    elif c == "service" and len(rest) == 2 and rest[0] in ("stop", "start", "restart", "status"):
+        cmd_service(rest[0], rest[1])
+    elif c == "cron-next":
+        cmd_cron_next(rest[0] if rest else "10")
+    elif c == "logs-query":
+        cmd_logs_query(rest)
+    elif c == "inspect":
+        cmd_inspect("--json" in rest)
     elif c == "services":
         for n, st, r in load_services():
             print(f"{n}: {st}" + (f"   (ready: {r})" if r else ""))

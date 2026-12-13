@@ -3,8 +3,9 @@
 # Works with macOS's bash 3.2: no mapfile, no associative arrays.
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 IMAGE="${CHRONOS_IMAGE:-chronos:base}"
+REMOTE_IMAGE="ghcr.io/molret/chronos"
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
 STATE_DIR="${CHRONOS_HOME:-$HOME/.chronos}"
 
@@ -73,7 +74,8 @@ usage() {
 chronos — Linux sandboxes where you own the clock
 
 Sandboxes
-  chronos build                          build the base image
+  chronos build                          build the base image locally
+  chronos pull                           download the prebuilt image for this version
   chronos install                        link chronos into your PATH
   chronos create <name> [--offline] [-- docker run args]
                                          e.g. -- -v "$PWD:/work" -p 5432:5432
@@ -87,24 +89,31 @@ Sandboxes
 Time (UTC)
   chronos time <name> now [--json]
   chronos time <name> set "2027-01-01 00:00:00"
-  chronos time <name> advance <dur> [--stop-on-error] [--until "<cmd>"] [--skip]
+  chronos time <name> advance <dur> [--dry-run] [--stop-on-error] [--until "<cmd>"] [--skip]
                                          runs every cron minute in between (90s, 24h, 7d, 1d12h)
                                          --stop-on-error: stop at the first failing minute (exit 3)
                                          --until: stop once <cmd> succeeds (checked after runs)
+                                         --dry-run: show what would run, run nothing
                                          --skip: jump without running crons
   chronos time <name> rewind <dur> | reset
 
 Crons
   chronos cron <name> add "<m h dom mon dow> <cmd>"   validated before it's saved
-  chronos cron <name> ls | remove <id> | validate | edit | clear
+  chronos cron <name> ls | next [n] | remove <id> | validate | edit | clear
 
 Services
-  chronos service <name> add <svc> "<start cmd>" [--ready "<check cmd>"]
+  chronos service <name> add <svc> "<start cmd>" [--ready "<check cmd>"] [--stop "<stop cmd>"]
                                          restarted after restore/fork; chronos waits for --ready
-  chronos service <name> ls
+                                         --stop: needed for services that daemonize (pg_ctlcluster)
+  chronos service <name> ls | stop <svc> | start <svc> | restart <svc> | status <svc>
 
 Logs
-  chronos logs <name> [-f | --failed | --summary | --json]
+  chronos logs <name> [-f | --failed | --summary]
+  chronos logs <name> [--since <dur>] [--job <id>] [--json]
+  chronos logs <name> --service <svc>    a service's own output
+
+Inspect
+  chronos inspect <name> [--json]        time, jobs with next run, services, run counts
 
 Snapshots
   chronos snapshot <name> <tag>          files, crons, services and the exact time
@@ -119,6 +128,9 @@ cmd="${1:-help}"; shift || true
 case "$cmd" in
   build)
     docker build ${CHRONOS_BASE:+--build-arg BASE="$CHRONOS_BASE"} -t "$IMAGE" "$HERE/image" ;;
+
+  pull)
+    docker pull "$REMOTE_IMAGE:$VERSION" && docker tag "$REMOTE_IMAGE:$VERSION" "$IMAGE" && echo "ready: $IMAGE" ;;
 
   install)
     target=""
@@ -145,7 +157,9 @@ case "$cmd" in
       esac
     done
     exists "$n" && die "sandbox '$n' already exists"
-    docker image inspect "$IMAGE" >/dev/null 2>&1 || "$0" build
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+      "$0" pull 2>/dev/null || "$0" build
+    fi
     save_args "$n" ${extra[@]+"${extra[@]}"} "$@"
     load_args "$n"
     run_sandbox "$n" "$IMAGE" ${SAVED[@]+"${SAVED[@]}"} || { docker rm -f "$(ctr "$n")" >/dev/null 2>&1; die "create failed"; }
@@ -181,17 +195,32 @@ case "$cmd" in
     rm -f "$(args_file "$1")"
     echo "destroyed $1 (snapshots kept: chronos snapshots $1)" ;;
 
+  inspect)
+    n="${1:-}"; need "$n"; must_exist "$n"; shift
+    agent "$n" inspect "$@" ;;
+
   service)
     n="${1:-}"; need "$n"; must_exist "$n"; shift
     sub="${1:-ls}"; shift || true
     case "$sub" in
       add)
         svc="${1:-}"; start="${2:-}"
-        [ -n "$svc" ] && [ -n "$start" ] || die "usage: chronos service $n add <svc> \"<start>\" [--ready \"<check>\"]"
-        ready=""; [ "${3:-}" = "--ready" ] && ready="${4:-}"
-        agent "$n" service-add "$svc" "$start" "$ready"
+        [ -n "$svc" ] && [ -n "$start" ] || die "usage: chronos service $n add <svc> \"<start>\" [--ready \"<check>\"] [--stop \"<stop>\"]"
+        shift 2
+        ready=""; stop=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --ready) ready="${2:-}"; shift 2 ;;
+            --stop)  stop="${2:-}"; shift 2 ;;
+            *) die "unknown option '$1'" ;;
+          esac
+        done
+        agent "$n" service-add "$svc" "$start" "$ready" "$stop"
         agent "$n" services-wait ;;
       ls) agent "$n" services ;;
+      stop|start|restart|status)
+        [ -n "${1:-}" ] || die "usage: chronos service $n $sub <svc>"
+        agent "$n" service "$sub" "$1" ;;
       *) die "unknown service command '$sub'" ;;
     esac ;;
 
@@ -211,6 +240,7 @@ case "$cmd" in
       add)      [ $# -gt 0 ] || die "usage: chronos cron $n add \"*/5 * * * * cmd\""
                 agent "$n" cron-add "$*"; agent "$n" jobs ;;
       ls)       agent "$n" jobs ;;
+      next)     agent "$n" cron-next "${1:-10}" ;;
       remove|rm) [ -n "${1:-}" ] || die "usage: chronos cron $n remove <id>"; agent "$n" cron-remove "$1" ;;
       validate) agent "$n" cron-validate ;;
       edit)     docker exec -it "$c" sh -c '${EDITOR:-vi} /etc/chronos/crontab'; agent "$n" cron-validate ;;
@@ -224,8 +254,11 @@ case "$cmd" in
       -f)        docker exec "$(ctr "$n")" tail -n 50 -F /var/log/chronos/jobs.log ;;
       --failed)  agent "$n" summary --failed ;;
       --summary) agent "$n" summary ;;
-      --json)    agent "$n" logs-json ;;
+      --service) [ -n "${2:-}" ] || die "usage: chronos logs $n --service <svc>"
+                 docker exec "$(ctr "$n")" cat "/var/log/chronos/service-$2.log" ;;
       "")        docker exec "$(ctr "$n")" cat /var/log/chronos/jobs.log ;;
+      --json)    if [ $# -eq 1 ]; then agent "$n" logs-json; else agent "$n" logs-query "$@"; fi ;;
+      --since|--job) agent "$n" logs-query "$@" ;;
       *) die "unknown logs option '$1'" ;;
     esac ;;
 

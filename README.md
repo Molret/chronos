@@ -11,7 +11,7 @@ You need Docker (Colima or Docker Desktop work on macOS).
 ```bash
 git clone https://github.com/Molret/chronos ~/chronos
 ~/chronos/chronos install
-chronos build
+chronos pull        # prebuilt image for amd64/arm64; or `chronos build` to build it locally
 ```
 
 ## For AI agents
@@ -29,10 +29,14 @@ chronos create dev -- -v "$PWD:/work"        # mount your repo at /work (under $
 chronos shell dev                             # a normal Linux (Debian)
 
 chronos service dev add pg 'pg_ctlcluster $(ls /etc/postgresql) main start' \
-  --ready "su postgres -c 'psql -tAc \"select 1\"'"   # restarted and awaited after restore
+  --ready "su postgres -c 'psql -tAc \"select 1\"'" \
+  --stop 'pg_ctlcluster $(ls /etc/postgresql) main stop'     # restarted and awaited after restore
 chronos cron dev add "*/15 * * * * cd /work && npm run sync"   # validated before it's saved
 
+chronos cron dev next 5                       # upcoming runs
+
 chronos time dev set "2027-01-01 00:00:00"    # UTC
+chronos time dev advance 30d --dry-run        # what would run, without running it
 chronos snapshot dev baseline                 # files, crons, services and the exact time
 chronos time dev advance 7d                   # runs every cron minute in between
 chronos time dev advance 30d --stop-on-error  # stop at the first failing minute (exit code 3)
@@ -41,6 +45,12 @@ chronos time dev advance 7d --until "test -f /work/done"
 chronos logs dev --summary                    # runs per exit code
 chronos logs dev --failed                     # failures only
 chronos logs dev --json                       # one JSON object per run
+chronos logs dev --since 6h --job 1           # filter by virtual time and job
+chronos logs dev --service pg                 # a service's own output
+chronos inspect dev --json                    # time, jobs with next run, services, run counts
+
+chronos service dev stop pg                   # simulate an outage by hand...
+chronos service dev start pg                  # ...and recovery (waits for --ready)
 
 chronos fork dev baseline dev-fix             # second sandbox from the same snapshot
 chronos restore dev baseline                  # keeps the current sandbox if anything fails
@@ -48,6 +58,18 @@ chronos destroy dev
 ```
 
 `chronos help` lists everything: `create --offline`, `cron remove|validate`, `snapshots rm`, `time now --json`, `version` and the rest.
+
+## Simulating outages
+
+Schedule them as crons with a fixed date, then advance through them:
+
+```bash
+chronos time dev set "2027-01-01 00:00:00"
+chronos cron dev add "0 0 3 1 * chronos-agent service stop pg"    # Jan 3, 00:00: Postgres goes down
+chronos cron dev add "0 6 3 1 * chronos-agent service start pg"   # Jan 3, 06:00: it comes back
+chronos time dev advance 7d
+chronos logs dev --summary
+```
 
 ## How it works
 
@@ -73,7 +95,8 @@ chronos destroy dev
 - **No exactly-once guarantee.** If chronos is killed in the middle of a minute, that minute's jobs may run again on the next `advance`.
 - **Editing `/chronos/clock` by hand:** write a temp file and `mv` it into place. A plain overwrite can be read half-written.
 - **libfaketime is built from a pinned upstream commit,** because the 0.9.10 package in Debian/Ubuntu breaks Python 3.11+ sleeps.
-- **Snapshots from v0.1 don't boot on v0.2.** Recreate them.
+- **Services that daemonize** (like `pg_ctlcluster`) need `--stop`; otherwise `service stop` only stops the process chronos started.
+- **After upgrading chronos, refresh the image** (`chronos pull` or `chronos build`). Snapshots from v0.1 don't boot on v0.2+.
 
 ## Tests
 
@@ -81,7 +104,7 @@ chronos destroy dev
 tests/run.sh
 ```
 
-Covers the clock in new and running processes, cron replay, Python sleeps across jumps, job timeouts, Postgres as a service, a clock that never goes backwards, invalid crons, `--stop-on-error` and `--until`, leap years, a full simulated year, JSON logs, services booting at the restored time, forks, failed restores, `--offline` and concurrent advances.
+Covers service stop/start/restart, `cron next`, `--dry-run`, `inspect` and log filters, plus the clock in new and running processes, cron replay, Python sleeps across jumps, job timeouts, Postgres as a service, a clock that never goes backwards, invalid crons, `--stop-on-error` and `--until`, leap years, a full simulated year, JSON logs, services booting at the restored time, forks, failed restores, `--offline` and concurrent advances.
 
 ## License
 

@@ -172,4 +172,34 @@ $C time $N advance 1h >/dev/null & $C time $N advance 1h >/dev/null & wait
 check "two 1h advances add up" "$($C exec $N -- date -u +%H:%M)" "02:00"
 check "12 runs, none twice" "$($C exec $N -- sh -c 'wc -l < /tmp/conc')" "12"
 
+echo "13. service control, cron next, dry run, inspect and log filters"
+$C destroy $N >/dev/null 2>&1; $C create $N >/dev/null
+$C service $N add web 'exec python3 -m http.server 8080' --ready 'curl -sf localhost:8080 >/dev/null' >/dev/null
+check "status ready" "$($C service $N status web)" "web: ready"
+$C service $N stop web >/dev/null
+check "status after stop" "$($C service $N status web)" "web: not ready"
+$C service $N start web >/dev/null
+check "status after start" "$($C service $N status web)" "web: ready"
+$C service $N restart web >/dev/null
+check "status after restart" "$($C service $N status web)" "web: ready"
+$C cron $N add '*/15 * * * * echo a' >/dev/null
+$C cron $N add '@daily echo b' >/dev/null
+$C time $N set "2032-01-01 00:00:00" >/dev/null
+check "cron next" "$($C cron $N next 2 | cut -c1-19 | tr '\n' ' ')" "2032-01-01 00:15:00 2032-01-01 00:30:00 "
+check "dry run" "$($C time $N advance 1d --dry-run | head -1 | grep -o '[0-9]* job runs')" "97 job runs"
+check "dry run ran nothing" "$($C logs $N --summary)" "runs: 0  "
+$C time $N advance 1d >/dev/null
+check "logs --job" "$($C logs $N --job 3 | grep -c 'job#3')" "1"   # line 1 is the crontab header
+check "logs --since 1h --json" "$($C logs $N --since 1h --json | wc -l | tr -d ' ')" "5"
+check "inspect --json" "$($C inspect $N --json | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["runs"]["total"], d["services"][0]["status"], d["jobs"][1]["next"])')" "97 ready 2032-01-03T00:00:00Z"
+$C cron $N clear
+$C cron $N add '0 0 3 1 * chronos-agent service stop web' >/dev/null
+$C cron $N add '30 0 3 1 * curl -sf localhost:8080 >/dev/null' >/dev/null
+$C cron $N add '0 6 3 1 * chronos-agent service start web' >/dev/null
+$C time $N set "2033-01-01 00:00:00" >/dev/null
+$C time $N advance 3d >/dev/null
+check "outage: request failed while down" "$($C logs $N --job 3 --since 3d --json | python3 -c 'import sys,json;print([json.loads(l)["exit"] for l in sys.stdin])')" "[7]"
+check "outage: service back afterwards" "$($C service $N status web)" "web: ready"
+check "service log has requests" "$([ "$($C logs $N --service web | grep -c 'GET /')" -ge 1 ] && echo yes || echo no)" "yes"
+
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

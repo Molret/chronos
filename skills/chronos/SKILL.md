@@ -19,11 +19,11 @@ command -v chronos || {
   ~/chronos/chronos install          # links into /usr/local/bin or ~/.local/bin
   export PATH="$HOME/.local/bin:$PATH"
 }
-chronos build
+chronos pull || chronos build       # prebuilt image, or build it locally
 chronos version
 ```
 
-If `chronos build` fails because Docker isn't running, tell the user. Don't try to work around it.
+If `chronos pull`/`build` fails because Docker isn't running, tell the user. Don't try to work around it.
 
 ## Core workflow
 
@@ -34,9 +34,12 @@ chronos service exp add db "<start cmd>" --ready "<check cmd>"
 chronos cron exp add "*/15 * * * * cd /work && <sync command>"   # rejected if invalid
 chronos time exp set "2027-01-01 00:00:00"      # UTC; set it right before the snapshot
 chronos snapshot exp baseline                   # files, crons, services and the exact time
+chronos time exp advance 7d --dry-run           # how many runs: estimate the real cost first
 chronos time exp advance 7d --stop-on-error     # exit code 3 = a job failed; the clock stays there
+chronos inspect exp --json                      # time, jobs with next run, services, run counts
 chronos logs exp --summary                      # runs per exit code
 chronos logs exp --json                         # one JSON object per run: at, started, job, cmd, exit, seconds, output
+chronos logs exp --since 6h --job 1 --json      # narrow it down
 chronos exec exp -- <query the resulting state>
 chronos destroy exp                             # always clean up
 ```
@@ -62,11 +65,25 @@ Mounted folders are shared between forks. Apply the fix inside the sandbox (or c
 ```bash
 chronos exec exp -- sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql'
 chronos service exp add pg 'pg_ctlcluster $(ls /etc/postgresql) main start' \
-  --ready "su postgres -c 'psql -tAc \"select 1\"'"
+  --ready "su postgres -c 'psql -tAc \"select 1\"'" \
+  --stop 'pg_ctlcluster $(ls /etc/postgresql) main stop'
 chronos exec exp -- su postgres -c "psql -c 'select now()'"   # virtual time
 ```
 
-Ignore `could not change directory to "/root"` from `su postgres`; it's harmless.
+Ignore `could not change directory to "/root"` from `su postgres`; it's harmless. Services that daemonize, like this one, need `--stop`.
+
+## Simulating outages
+
+Schedule them as crons with a fixed date inside the simulated window, then advance through them:
+
+```bash
+chronos time exp set "2027-01-01 00:00:00"
+chronos cron exp add "0 0 3 1 * chronos-agent service stop pg"    # Jan 3, 00:00: Postgres goes down
+chronos cron exp add "0 6 3 1 * chronos-agent service start pg"   # Jan 3, 06:00: it comes back
+chronos time exp advance 7d
+```
+
+Then check how the system recovered: `logs --summary`, `logs --since`, and the state you query. By hand: `chronos service exp stop|start|restart|status <svc>`.
 
 ## Commands
 
@@ -77,12 +94,15 @@ Ignore `could not change directory to "/root"` from `su postgres`; it's harmless
 | `chronos exec <n> -- <cmd>` | Run a command inside; returns its exit code |
 | `chronos time <n> now [--json]` | Current virtual time |
 | `chronos time <n> set "<YYYY-MM-DD HH:MM:SS>"` | Jump to a date, without running crons in between |
-| `chronos time <n> advance <dur> [--stop-on-error] [--until "<cmd>"] [--skip]` | Move forward running every due cron minute (`90s`, `15m`, `24h`, `7d`, `1d12h`) |
+| `chronos time <n> advance <dur> [--dry-run] [--stop-on-error] [--until "<cmd>"] [--skip]` | Move forward running every due cron minute (`90s`, `15m`, `24h`, `7d`, `1d12h`) |
 | `chronos time <n> rewind <dur>` / `reset` | Move back, or return to real time |
 | `chronos cron <n> add "<5-field spec> <cmd>"` | Add a job; `@daily` and `@hourly` work |
-| `chronos cron <n> ls` / `remove <id>` / `validate` / `clear` | Manage jobs (ids come from `ls`) |
-| `chronos service <n> add <svc> "<start>" [--ready "<check>"]` | Long-running service, restarted after `restore`/`fork` |
-| `chronos logs <n> [-f\|--failed\|--summary\|--json]` | Job log with virtual timestamps |
+| `chronos cron <n> ls` / `next [n]` / `remove <id>` / `validate` / `clear` | Manage jobs (ids come from `ls`) |
+| `chronos service <n> add <svc> "<start>" [--ready "<check>"] [--stop "<stop>"]` | Long-running service, restarted after `restore`/`fork` |
+| `chronos service <n> stop\|start\|restart\|status <svc>` | Control a service; `start` waits for `--ready` |
+| `chronos logs <n> [-f\|--failed\|--summary]` | Job log with virtual timestamps |
+| `chronos logs <n> [--since <dur>] [--job <id>] [--json]` / `--service <svc>` | Filtered runs, or a service's output |
+| `chronos inspect <n> [--json]` | Time, jobs with next run, services, run counts |
 | `chronos snapshot <n> <tag>` / `restore <n> <tag>` | Save, or safely go back to, files, crons, services and the exact time |
 | `chronos snapshots <n> [rm <tag>]` | List or delete snapshots |
 | `chronos destroy <n>` | Delete the sandbox (snapshots stay) |
@@ -96,7 +116,7 @@ Ignore `could not change directory to "/root"` from `su postgres`; it's harmless
   - External APIs live in real time. Mock or stub them.
 - **Late runs are flagged.** If a job runs longer than the gap to the next scheduled minute, the next jobs run late (the clock never goes backwards). Check `late` in the logs and the `started` field in JSON before drawing conclusions about timing.
 - **Prefer `restore` over `rewind`** to go back in time.
-- **Estimate the real cost first.** Jobs run one after another, so the real time is roughly runs × job duration. Timeouts, set with `-e` on `create`: `CHRONOS_JOB_TIMEOUT` (300 s), `CHRONOS_READY_TIMEOUT` (120 s).
+- **Estimate the real cost first** with `advance <dur> --dry-run`. Jobs run one after another, so the real time is roughly runs × job duration. Timeouts, set with `-e` on `create`: `CHRONOS_JOB_TIMEOUT` (300 s), `CHRONOS_READY_TIMEOUT` (120 s).
 - **Static binaries** (Go, musl/Alpine) don't see the virtual clock.
 - **Report evidence, not guesses.**
   - Report the simulated span, the number of runs and the failures (`logs --summary` / `--json`), and the state you queried at the end.
