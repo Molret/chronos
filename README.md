@@ -10,7 +10,7 @@ You need Docker (Colima or Docker Desktop work on macOS).
 
 ```bash
 git clone https://github.com/Molret/chronos ~/chronos
-ln -s ~/chronos/chronos /usr/local/bin/chronos
+~/chronos/chronos install
 chronos build
 ```
 
@@ -25,13 +25,17 @@ npx skills add Molret/chronos -y
 ## Usage
 
 ```bash
-chronos create dev -- -v "$PWD:/work"        # mount your repo at /work
+chronos create dev -- -v "$PWD:/work"        # mount your repo at /work (under $HOME on Colima)
 chronos shell dev                             # a normal Linux (Debian)
 
 chronos time dev set "2027-01-01 00:00:00"    # UTC
 chronos cron dev add "*/15 * * * * cd /work && npm run sync"
 chronos time dev advance 7d                   # runs every cron minute in between
 chronos logs dev                              # what ran, when (virtual time), exit code and output
+chronos logs dev --summary                    # runs per exit code (--failed: failures only)
+
+chronos service dev add pg 'pg_ctlcluster $(ls /etc/postgresql) main start' \
+  --ready "su postgres -c 'psql -tAc \"select 1\"'"   # restarted and awaited after restore
 
 chronos snapshot dev before
 chronos restore dev before
@@ -45,10 +49,14 @@ chronos destroy dev
 - **Clock:** libfaketime is loaded into every process (`/etc/ld.so.preload`) and reads an offset from `/chronos/clock` on every call. Change the offset and every process sees it immediately, including ones that are already running.
 - **Crons:** `chronos-agent` reads `/etc/chronos/crontab` (standard syntax, including `@daily` and `@hourly`). `advance` walks through each minute in order, pins the clock to it and runs the jobs that are due. That's why `advance 1d` runs a `*/15` job exactly 96 times, where a regular cron would run it once after a big jump.
 - **Without `advance`:** the clock keeps ticking on its own and crons fire in real time. If someone edits `/chronos/clock` by hand, the jump is logged but not replayed.
-- **Snapshots:** `docker commit`. They keep files and the clock, not memory, so processes start fresh after a restore.
+- **Snapshots:** `docker commit`, plus the exact virtual time. `restore` reuses the original mounts, puts the clock back to the same instant and restarts the services. Memory isn't saved, so processes start fresh.
+- **Services:** started by the container's entrypoint, so they survive `chronos exec` exiting. libfaketime's shared memory is disabled (`FAKETIME_DISABLE_SHM=1`); otherwise processes forked by a daemon started from `exec` crash when that `exec` ends (Postgres backends do).
 
 ## Known limits
 
+- **Mounts on Colima:** only `$HOME` is shared with the VM by default. `create` warns if a mount comes up empty inside.
+- **The clock keeps ticking between commands.** For reproducible runs, `set` the time right before `snapshot`; `restore` brings back that exact instant.
+- **Files in mounts live on the host,** so `restore` doesn't roll them back.
 - **Static binaries** (Go, musl/Alpine) don't see the virtual clock. That's why the image is Debian.
 - **External APIs** live in real time (tokens, rate limits). Mock them if they matter.
 - **Jobs run one after another** during `advance`. If a real job takes 5 s, 96 runs take about 8 minutes. Per-job timeout: `-e CHRONOS_JOB_TIMEOUT=300` on `create` (default 300 s).

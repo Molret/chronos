@@ -11,12 +11,37 @@ need() { [ -n "${1:-}" ] || die "missing sandbox name (see: chronos help)"; }
 exists() { docker inspect "$(ctr "$1")" >/dev/null 2>&1; }
 must_exist() { exists "$1" || die "no sandbox '$1' (try: chronos create $1)"; }
 agent() { local n="$1"; shift; docker exec "$(ctr "$n")" chronos-agent "$@"; }
+STATE_DIR="${CHRONOS_HOME:-$HOME/.chronos}"
+args_file() { echo "$STATE_DIR/$1.args"; }
+
+# Warn when a bind mount comes up empty inside but isn't empty on the host
+# (Colima/Docker Desktop only share some host folders, e.g. $HOME on Colima).
+check_mounts() {
+  local n="$1"; shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -v|--volume) spec="$2"; shift ;;
+      -v*) spec="${1#-v}" ;;
+      --volume=*) spec="${1#--volume=}" ;;
+      *) shift; continue ;;
+    esac
+    shift
+    host="${spec%%:*}"; rest="${spec#*:}"; inside="${rest%%:*}"
+    [ -d "$host" ] || continue
+    if [ -n "$(ls -A "$host" 2>/dev/null)" ] && \
+       [ -z "$(docker exec "$(ctr "$n")" sh -c "ls -A '$inside' 2>/dev/null")" ]; then
+      echo "chronos: warning: '$host' is not empty but '$inside' is empty inside the sandbox." >&2
+      echo "         Your Docker VM probably doesn't share that folder (Colima only shares \$HOME by default)." >&2
+    fi
+  done
+}
 
 usage() {
   cat <<'EOF'
 chronos — Linux sandboxes where you own the clock
 
   chronos build                          build the base image
+  chronos install                        link chronos into your PATH
   chronos create <name> [-- docker run args]   e.g. -- -v "$PWD:/work" -p 5432:5432
   chronos ls                             list sandboxes
   chronos shell <name>                   open bash inside
@@ -33,9 +58,14 @@ chronos — Linux sandboxes where you own the clock
   chronos cron <name> add "*/15 * * * * <cmd>"
   chronos cron <name> ls | edit | clear
 
-  chronos logs <name> [-f]               cron job log (virtual timestamps)
+  chronos service <name> add <svc> "<start cmd>" [--ready "<check cmd>"]
+                                         started on create/restore; chronos waits for --ready
+  chronos service <name> ls
+
+  chronos logs <name> [-f|--failed|--summary]   cron job log (virtual timestamps)
   chronos snapshot <name> <tag>          save filesystem + clock
-  chronos restore <name> <tag>           recreate the sandbox from a snapshot
+  chronos restore <name> <tag>           recreate from a snapshot: same mounts, exact time,
+                                         services restarted and waited for
   chronos snapshots <name>
 EOF
 }
@@ -45,12 +75,24 @@ case "$cmd" in
   build)
     docker build ${CHRONOS_BASE:+--build-arg BASE="$CHRONOS_BASE"} -t "$IMAGE" "$HERE/image" ;;
 
+  install)
+    target=""
+    for d in /usr/local/bin "$HOME/.local/bin"; do
+      if [ -w "$d" ] || { [ "$d" = "$HOME/.local/bin" ] && mkdir -p "$d"; }; then target="$d"; break; fi
+    done
+    ln -sf "$HERE/chronos" "$target/chronos"
+    echo "linked $target/chronos"
+    case ":$PATH:" in *":$target:"*) ;; *) echo "add to your shell profile: export PATH=\"$target:\$PATH\"" ;; esac ;;
+
   create)
     n="${1:-}"; need "$n"; shift
     [ "${1:-}" = "--" ] && shift
     exists "$n" && die "sandbox '$n' already exists"
     docker image inspect "$IMAGE" >/dev/null 2>&1 || "$0" build
+    mkdir -p "$STATE_DIR"; : > "$(args_file "$n")"
+    [ $# -gt 0 ] && printf '%s\n' "$@" > "$(args_file "$n")"
     docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 "$@" "$IMAGE" >/dev/null
+    check_mounts "$n" "$@"
     echo "created $n — try: chronos shell $n" ;;
 
   ls)
@@ -66,7 +108,20 @@ case "$cmd" in
     docker exec "$(ctr "$n")" "$@" ;;
 
   destroy)
-    need "${1:-}"; docker rm -f "$(ctr "$1")" >/dev/null && echo "destroyed $1" ;;
+    need "${1:-}"; docker rm -f "$(ctr "$1")" >/dev/null && rm -f "$(args_file "$1")" && echo "destroyed $1" ;;
+
+  service)
+    n="${1:-}"; need "$n"; must_exist "$n"; shift
+    sub="${1:-ls}"; shift || true
+    case "$sub" in
+      add)
+        svc="${1:-}"; start="${2:-}"; [ -n "$svc" ] && [ -n "$start" ] || die "usage: chronos service $n add <svc> \"<start>\" [--ready \"<check>\"]"
+        ready=""; [ "${3:-}" = "--ready" ] && ready="${4:-}"
+        agent "$n" service-add "$svc" "$start" "$ready"
+        agent "$n" services-wait ;;
+      ls) agent "$n" services ;;
+      *) die "unknown service command '$sub'" ;;
+    esac ;;
 
   time)
     n="${1:-}"; need "$n"; must_exist "$n"; shift
@@ -92,20 +147,31 @@ case "$cmd" in
 
   logs)
     n="${1:-}"; need "$n"; must_exist "$n"; shift
-    if [ "${1:-}" = "-f" ]; then docker exec "$(ctr "$n")" tail -n 50 -F /var/log/chronos/jobs.log
-    else docker exec "$(ctr "$n")" cat /var/log/chronos/jobs.log; fi ;;
+    case "${1:-}" in
+      -f) docker exec "$(ctr "$n")" tail -n 50 -F /var/log/chronos/jobs.log ;;
+      --failed) agent "$n" summary --failed ;;
+      --summary) agent "$n" summary ;;
+      *) docker exec "$(ctr "$n")" cat /var/log/chronos/jobs.log ;;
+    esac ;;
 
   snapshot)
     n="${1:-}"; t="${2:-}"; need "$n"; [ -n "$t" ] || die "missing tag"; must_exist "$n"
+    agent "$n" mark-snapshot
     docker commit "$(ctr "$n")" "chronos-snap/$n:$t" >/dev/null
     echo "snapshot $n:$t saved (clock at: $(agent "$n" now | head -1))" ;;
 
   restore)
     n="${1:-}"; t="${2:-}"; need "$n"; [ -n "$t" ] || die "missing tag"
     docker image inspect "chronos-snap/$n:$t" >/dev/null 2>&1 || die "no snapshot $n:$t"
+    saved=()
+    if [ -f "$(args_file "$n")" ]; then
+      while IFS= read -r a; do saved+=("$a"); done < "$(args_file "$n")"
+    fi
     docker rm -f "$(ctr "$n")" >/dev/null 2>&1 || true
-    docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 "chronos-snap/$n:$t" >/dev/null
-    echo "restored $n from $t (processes restarted; files and clock restored)" ;;
+    docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 ${saved[@]+"${saved[@]}"} "chronos-snap/$n:$t" >/dev/null
+    agent "$n" restore-time >/dev/null
+    agent "$n" services-wait
+    echo "restored $n from $t at $(agent "$n" now | head -1) (same mounts; processes restarted)" ;;
 
   snapshots)
     need "${1:-}"; docker images "chronos-snap/$1" --format '{{.Tag}}\t{{.CreatedSince}}' ;;

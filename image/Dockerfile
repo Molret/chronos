@@ -21,7 +21,10 @@ RUN apt-get update \
 ENV TZ=UTC \
     FAKETIME_TIMESTAMP_FILE=/chronos/clock \
     FAKETIME_NO_CACHE=1 \
-    FAKETIME_SKIP_CMDS=chronos-py
+    FAKETIME_SKIP_CMDS=chronos-py \
+    FAKETIME_DISABLE_SHM=1
+# FAKETIME_DISABLE_SHM: otherwise daemons started from `chronos exec` share a semaphore
+# owned by that exec; when it exits, forked children (Postgres backends) crash.
 # Do NOT set FAKETIME_DONT_FAKE_MONOTONIC: it makes every Python 3.11+ sleep fail with EINVAL.
 
 COPY --from=libfaketime /usr/local/lib/faketime /usr/local/lib/faketime

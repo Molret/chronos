@@ -71,4 +71,26 @@ check "marker gone" "$($C exec $N -- sh -c 'test -e /tmp/marker && echo yes || e
 check "clock back"  "$($C exec $N -- date -u +%F)" "2027-03-31"
 docker rmi "chronos-snap/$N:before" >/dev/null 2>&1
 
+echo "6. Postgres as a service: survives exec, sees virtual time, comes back after restore"
+$C destroy $N >/dev/null 2>&1
+$C create $N >/dev/null
+$C exec $N -- sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql >/dev/null 2>&1'
+$C service $N add pg 'pg_ctlcluster $(ls /etc/postgresql) main start' --ready "su postgres -c 'psql -tAc \"select 1\"'" >/dev/null
+$C time $N set "2027-05-10 00:00:00" >/dev/null
+$C exec $N -- su postgres -c "psql -qc 'create table ticks(at timestamptz)'"
+check "pg now()" "$($C exec $N -- su postgres -c "psql -tAc 'select now()::date'")" "2027-05-10"
+$C cron $N add "*/15 * * * * su postgres -c \"psql -qc 'insert into ticks values (now())'\"" >/dev/null
+$C time $N set "2027-05-10 00:00:00" >/dev/null
+$C time $N advance 1d >/dev/null
+check "pg rows" "$($C exec $N -- su postgres -c "psql -tAc 'select count(*) from ticks'")" "96"
+check "pg last" "$($C exec $N -- su postgres -c "psql -tAc \"select to_char(max(at) at time zone 'UTC','YYYY-MM-DD HH24:MI')\"")" "2027-05-11 00:00"
+check "summary" "$($C logs $N --summary)" "runs: 96  exit=0: 96"
+$C time $N set "2027-06-01 12:00:00" >/dev/null
+$C snapshot $N pg >/dev/null
+sleep 3
+$C restore $N pg >/dev/null
+check "exact time after restore" "$($C exec $N -- date -u '+%F %H:%M')" "2027-06-01 12:00"
+check "pg back after restore" "$($C exec $N -- su postgres -c "psql -tAc 'select count(*) from ticks'")" "96"
+docker rmi "chronos-snap/$N:pg" >/dev/null 2>&1
+
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

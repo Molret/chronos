@@ -15,8 +15,9 @@ Requires Docker (Colima or Docker Desktop on macOS).
 
 ```bash
 command -v chronos || {
-  git clone https://github.com/Molret/chronos ~/chronos
-  ln -sf ~/chronos/chronos /usr/local/bin/chronos 2>/dev/null || export PATH="$HOME/chronos:$PATH"
+  [ -d ~/chronos ] || git clone https://github.com/Molret/chronos ~/chronos
+  ~/chronos/chronos install          # links into /usr/local/bin or ~/.local/bin
+  export PATH="$HOME/.local/bin:$PATH"
 }
 chronos build
 ```
@@ -26,18 +27,30 @@ If `chronos build` fails because Docker isn't running, tell the user. Don't try 
 ## Core workflow
 
 ```bash
-chronos create exp -- -v "$PWD:/work"           # mount the project at /work
+chronos create exp -- -v "$PWD:/work"           # mount the project at /work (must be under $HOME on Colima)
 chronos exec exp -- sh -c 'cd /work && <install deps>'
-chronos time exp set "2027-01-01 00:00:00"      # UTC, deterministic start
+chronos service exp add db "<start cmd>" --ready "<check cmd>"   # long-running services
 chronos cron exp add "*/15 * * * * cd /work && <sync command>"
-chronos snapshot exp baseline                   # so you can repeat the experiment
+chronos time exp set "2027-01-01 00:00:00"      # UTC; set it right before the snapshot
+chronos snapshot exp baseline                   # saves files, crons, services and the exact time
 chronos time exp advance 7d                     # replays every due cron run, in order
-chronos logs exp                                # virtual timestamp, exit code, output per run
+chronos logs exp --summary                      # runs per exit code; --failed shows only failures
 chronos exec exp -- <query the resulting state>
 chronos destroy exp                             # always clean up
 ```
 
-To compare a fix against the original: `chronos restore exp baseline`, apply the change, run the same `advance`, then compare the logs and state.
+To compare a fix against the original: `chronos restore exp baseline` (same mounts, exact time, services restarted and ready), apply the change, run the same `advance`, then compare the summaries and the state.
+
+## Postgres
+
+```bash
+chronos exec exp -- sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql'
+chronos service exp add pg 'pg_ctlcluster $(ls /etc/postgresql) main start' \
+  --ready "su postgres -c 'psql -tAc \"select 1\"'"
+chronos exec exp -- su postgres -c "psql -c 'select now()'"   # virtual time
+```
+
+Start services with `chronos service add`, not with `chronos exec -- ... &`: services are restarted after `restore`, and chronos waits until `--ready` passes before returning.
 
 ## Commands
 
@@ -53,13 +66,15 @@ To compare a fix against the original: `chronos restore exp baseline`, apply the
 | `chronos time <n> rewind <dur>` / `reset` | Move back, or return to real time |
 | `chronos cron <n> add "<5-field spec> <cmd>"` | Add a job. `@daily` and `@hourly` work |
 | `chronos cron <n> ls` / `clear` | List or remove jobs |
-| `chronos logs <n> [-f]` | Job log with virtual timestamps |
-| `chronos snapshot <n> <tag>` / `restore <n> <tag>` | Save or restore files and clock (processes restart) |
+| `chronos service <n> add <svc> "<start>" [--ready "<check>"]` | Long-running service, restarted after `restore` |
+| `chronos logs <n> [-f\|--failed\|--summary]` | Job log with virtual timestamps, failures only, or counts per exit code |
+| `chronos snapshot <n> <tag>` / `restore <n> <tag>` | Save or restore files, exact time and services, with the same mounts |
 | `chronos destroy <n>` | Delete the sandbox |
 
 ## Rules
 
-- **Long-running services** (Postgres, Redis, workers) are started inside with `chronos exec <n> -- sh -c '<start> &'`, and must be started again after `restore`.
+- **Files you write inside a mount live on the host**, not in the snapshot. A restore doesn't bring back their previous content. Keep experiment state inside the sandbox (or in the database).
+- **Never load changes before `--ready` passes.** `chronos service add` and `chronos restore` already wait for it.
 - **Prefer `restore` over `rewind`** to go back in time. The monotonic clock jumps too, and going backwards can stretch pending sleeps.
 - **Real time cost:** jobs run sequentially during `advance`, so the real time is runs × job duration. Estimate it before advancing 30 days with a slow job. Per-job timeout: `-e CHRONOS_JOB_TIMEOUT=<s>` on `create` (default 300).
 - **Outside the virtual clock:**

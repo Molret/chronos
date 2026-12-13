@@ -299,6 +299,104 @@ def cmd_daemon():
         nap(1)
 
 
+# ---------- snapshots ----------
+
+SNAP_AT = "/chronos/snapshot_at"
+
+
+def cmd_mark_snapshot():
+    # Save the exact virtual time, so restore brings back the time, not just the offset.
+    with open(SNAP_AT, "w") as f:
+        f.write(f"{virtual_now():.3f}\n")
+
+
+def cmd_restore_time():
+    try:
+        ts = float(open(SNAP_AT).read().strip())
+    except (FileNotFoundError, ValueError):
+        return
+    jump(ts, "restored to snapshot time")
+
+
+# ---------- services ----------
+
+SERVICES = "/etc/chronos/services"
+
+
+def load_services():
+    out = []
+    try:
+        for line in open(SERVICES).read().splitlines():
+            if line.strip() and not line.startswith("#"):
+                name, start, ready = (line.split("\t") + ["", ""])[:3]
+                out.append((name, start, ready))
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def sh_ok(cmd: str) -> bool:
+    return subprocess.run(["/bin/sh", "-c", cmd], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def cmd_service_add(name, start, ready):
+    if any(n == name for n, _, _ in load_services()):
+        sys.exit(f"chronos: service '{name}' already exists")
+    with open(SERVICES, "a") as f:
+        f.write(f"{name}\t{start}\t{ready}\n")
+    start_service(name, start)
+
+
+def start_service(name, start):
+    logf = open(f"/var/log/chronos/service-{name}.log", "a")
+    subprocess.Popen(["/bin/sh", "-c", start], stdout=logf, stderr=subprocess.STDOUT,
+                     start_new_session=True)
+
+
+def cmd_services_start():
+    for name, start, _ in load_services():
+        start_service(name, start)
+
+
+def cmd_services_wait(timeout=120):
+    pending = [(n, r) for n, _, r in load_services() if r]
+    t0 = time.monotonic()
+    while pending:
+        pending = [(n, r) for n, r in pending if not sh_ok(r)]
+        if not pending:
+            break
+        if time.monotonic() - t0 > timeout:
+            sys.exit("chronos: services not ready: " + ", ".join(n for n, _ in pending))
+        nap(0.5)
+    for n, _, _ in load_services():
+        print(f"service {n}: ready")
+
+
+# ---------- logs ----------
+
+def cmd_summary(failed_only: bool):
+    counts, show, keep = {}, [], False
+    try:
+        lines = open(LOG).read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for l in lines:
+        m = re.search(r"job#\d+ exit=(\S+)", l)
+        if m:
+            code = m.group(1)
+            counts[code] = counts.get(code, 0) + 1
+            keep = code != "0"
+        elif not l.startswith("    "):
+            keep = False  # clock notes and other agent lines
+        if failed_only and keep:
+            show.append(l)
+    if failed_only and show:
+        print("\n".join(show[-200:]))
+    total = sum(counts.values())
+    print(f"runs: {total}  " + "  ".join(f"exit={k}: {v}" for k, v in sorted(counts.items())))
+
+
 def main(argv):
     if not argv:
         sys.exit(__doc__)
@@ -316,6 +414,21 @@ def main(argv):
     elif c == "jobs":
         for j in load_jobs():
             print(f"job#{j['id']}: {j['cmd']}")
+    elif c == "mark-snapshot":
+        cmd_mark_snapshot()
+    elif c == "restore-time":
+        cmd_restore_time()
+    elif c == "service-add" and len(rest) >= 2:
+        cmd_service_add(rest[0], rest[1], rest[2] if len(rest) > 2 else "")
+    elif c == "services":
+        for n, st, r in load_services():
+            print(f"{n}: {st}" + (f"   (ready: {r})" if r else ""))
+    elif c == "services-start":
+        cmd_services_start()
+    elif c == "services-wait":
+        cmd_services_wait()
+    elif c == "summary":
+        cmd_summary("--failed" in rest)
     elif c == "daemon":
         cmd_daemon()
     else:
