@@ -4,10 +4,12 @@ ARG BASE=debian:bookworm-slim
 # time.sleep() (clock_nanosleep -> EINVAL). Fixed upstream, not yet released.
 FROM ${BASE} AS libfaketime
 ARG LIBFAKETIME_REF=8dafe09d0aa119fd34f3f2377b04e75643b9c370
+COPY chronos-defaults.c /chronos-defaults.c
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential git ca-certificates \
  && git clone https://github.com/wolfcw/libfaketime /src \
  && git -C /src checkout "$LIBFAKETIME_REF" \
+ && cat /chronos-defaults.c >> /src/src/libfaketime.c \
  && make -C /src/src PREFIX=/usr/local LIBDIRNAME=/lib/faketime \
  && make -C /src/src PREFIX=/usr/local LIBDIRNAME=/lib/faketime install
 
@@ -25,6 +27,8 @@ ENV TZ=UTC \
     FAKETIME_DISABLE_SHM=1
 # FAKETIME_DISABLE_SHM: otherwise daemons started from `chronos exec` share a semaphore
 # owned by that exec; when it exits, forked children (Postgres backends) crash.
+# These four are also compiled in as defaults (chronos-defaults.c) for processes
+# launched with a clean environment, such as pg_ctlcluster.
 # Do NOT set FAKETIME_DONT_FAKE_MONOTONIC: it makes every Python 3.11+ sleep fail with EINVAL.
 
 COPY --from=libfaketime /usr/local/lib/faketime /usr/local/lib/faketime

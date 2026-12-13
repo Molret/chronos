@@ -169,8 +169,8 @@ case "$cmd" in
     fi
     docker rm -f "$(ctr "$n")" >/dev/null 2>&1 || true
     docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 ${saved[@]+"${saved[@]}"} "chronos-snap/$n:$t" >/dev/null
-    agent "$n" restore-time >/dev/null
     agent "$n" services-wait
+    agent "$n" restore-time >/dev/null
     echo "restored $n from $t at $(agent "$n" now | head -1) (same mounts; processes restarted)" ;;
 
   snapshots)
