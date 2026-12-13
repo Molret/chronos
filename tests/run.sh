@@ -83,7 +83,7 @@ $C cron $N add "*/15 * * * * su postgres -c \"psql -qc 'insert into ticks values
 $C time $N set "2027-05-10 00:00:00" >/dev/null
 $C time $N advance 1d >/dev/null
 check "pg rows" "$($C exec $N -- su postgres -c "psql -tAc 'select count(*) from ticks'")" "96"
-check "pg last" "$($C exec $N -- su postgres -c "psql -tAc \"select to_char(max(ts) at time zone 'UTC','YYYY-MM-DD HH24:MI')\"")" "2027-05-11 00:00"
+check "pg last" "$($C exec $N -- su postgres -c "psql -tAc \"select to_char(max(ts) at time zone 'UTC','YYYY-MM-DD HH24:MI') from ticks\"")" "2027-05-11 00:00"
 check "summary" "$($C logs $N --summary)" "runs: 96  exit=0: 96"
 $C time $N set "2027-06-01 12:00:00" >/dev/null
 $C snapshot $N pg >/dev/null
