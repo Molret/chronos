@@ -1,6 +1,6 @@
 #!/bin/sh
-# Keep the clock offset from the image (snapshots restore their virtual time).
-[ -f /chronos/clock ] || echo "+0" > /chronos/clock
-chronos-agent services-start >>/var/log/chronos/agent.log 2>&1
+# Restore the snapshot time (if this container comes from a snapshot) before
+# starting services, so they never boot with the wrong date. Then start the cron daemon.
+chronos-agent boot >>/var/log/chronos/agent.log 2>&1
 chronos-agent daemon >>/var/log/chronos/agent.log 2>&1 &
 exec "$@"

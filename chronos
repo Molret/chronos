@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # chronos — Linux sandboxes where you own the clock.
+# Works with macOS's bash 3.2: no mapfile, no associative arrays.
 set -euo pipefail
 
+VERSION="0.2.0"
 IMAGE="${CHRONOS_IMAGE:-chronos:base}"
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+STATE_DIR="${CHRONOS_HOME:-$HOME/.chronos}"
 
 die() { echo "chronos: $*" >&2; exit 1; }
 ctr() { echo "chronos-$1"; }
@@ -11,16 +14,45 @@ need() { [ -n "${1:-}" ] || die "missing sandbox name (see: chronos help)"; }
 exists() { docker inspect "$(ctr "$1")" >/dev/null 2>&1; }
 must_exist() { exists "$1" || die "no sandbox '$1' (try: chronos create $1)"; }
 agent() { local n="$1"; shift; docker exec "$(ctr "$n")" chronos-agent "$@"; }
-STATE_DIR="${CHRONOS_HOME:-$HOME/.chronos}"
 args_file() { echo "$STATE_DIR/$1.args"; }
+snap() { echo "chronos-snap/$1:$2"; }
+
+# Saved `docker run` args of a sandbox, one per line, read into SAVED (bash 3.2 safe).
+load_args() {
+  SAVED=()
+  if [ -f "$(args_file "$1")" ]; then
+    while IFS= read -r a; do SAVED+=("$a"); done < "$(args_file "$1")"
+  fi
+}
+save_args() {
+  local n="$1"; shift
+  mkdir -p "$STATE_DIR"; : > "$(args_file "$n")"
+  [ $# -gt 0 ] && printf '%s\n' "$@" > "$(args_file "$n")"
+  return 0
+}
+
+# Start a container and wait until its boot finished (time restored, services
+# started) and every service passed its --ready check.
+run_sandbox() {
+  local n="$1" image="$2"; shift 2
+  docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 \
+    --tmpfs /run/chronos "$@" "$image" >/dev/null
+  local i=0
+  until docker exec "$(ctr "$n")" test -f /run/chronos/booted 2>/dev/null; do
+    i=$((i + 1)); [ $i -lt 300 ] || { echo "chronos: sandbox '$n' did not boot" >&2; return 1; }
+    sleep 0.1
+  done
+  agent "$n" services-wait >/dev/null
+}
 
 # Warn when a bind mount comes up empty inside but isn't empty on the host
 # (Colima/Docker Desktop only share some host folders, e.g. $HOME on Colima).
 check_mounts() {
   local n="$1"; shift
+  local spec host rest inside
   while [ $# -gt 0 ]; do
     case "$1" in
-      -v|--volume) spec="$2"; shift ;;
+      -v|--volume) spec="${2:-}"; shift ;;
       -v*) spec="${1#-v}" ;;
       --volume=*) spec="${1#--volume=}" ;;
       *) shift; continue ;;
@@ -40,33 +72,46 @@ usage() {
   cat <<'EOF'
 chronos — Linux sandboxes where you own the clock
 
+Sandboxes
   chronos build                          build the base image
   chronos install                        link chronos into your PATH
-  chronos create <name> [-- docker run args]   e.g. -- -v "$PWD:/work" -p 5432:5432
-  chronos ls                             list sandboxes
-  chronos shell <name>                   open bash inside
-  chronos exec <name> -- <cmd...>        run a command inside
+  chronos create <name> [--offline] [-- docker run args]
+                                         e.g. -- -v "$PWD:/work" -p 5432:5432
+                                         --offline: no network at all
+  chronos fork <name> <tag> <new> [--offline]   new sandbox from a snapshot
+  chronos ls
+  chronos shell <name>
+  chronos exec <name> -- <cmd...>        exit code is the command's
   chronos destroy <name>
 
-  chronos time <name> now
-  chronos time <name> advance <dur>      runs every cron minute in between (24h, 7d, 1d12h)
-  chronos time <name> advance <dur> --skip   jump without running crons
-  chronos time <name> rewind <dur>
-  chronos time <name> set "2027-01-01 00:00:00"   (UTC)
-  chronos time <name> reset              back to real time
+Time (UTC)
+  chronos time <name> now [--json]
+  chronos time <name> set "2027-01-01 00:00:00"
+  chronos time <name> advance <dur> [--stop-on-error] [--until "<cmd>"] [--skip]
+                                         runs every cron minute in between (90s, 24h, 7d, 1d12h)
+                                         --stop-on-error: stop at the first failing minute (exit 3)
+                                         --until: stop once <cmd> succeeds (checked after runs)
+                                         --skip: jump without running crons
+  chronos time <name> rewind <dur> | reset
 
-  chronos cron <name> add "*/15 * * * * <cmd>"
-  chronos cron <name> ls | edit | clear
+Crons
+  chronos cron <name> add "<m h dom mon dow> <cmd>"   validated before it's saved
+  chronos cron <name> ls | remove <id> | validate | edit | clear
 
+Services
   chronos service <name> add <svc> "<start cmd>" [--ready "<check cmd>"]
-                                         started on create/restore; chronos waits for --ready
+                                         restarted after restore/fork; chronos waits for --ready
   chronos service <name> ls
 
-  chronos logs <name> [-f|--failed|--summary]   cron job log (virtual timestamps)
-  chronos snapshot <name> <tag>          save filesystem + clock
-  chronos restore <name> <tag>           recreate from a snapshot: same mounts, exact time,
-                                         services restarted and waited for
-  chronos snapshots <name>
+Logs
+  chronos logs <name> [-f | --failed | --summary | --json]
+
+Snapshots
+  chronos snapshot <name> <tag>          files, crons, services and the exact time
+  chronos restore <name> <tag>           safe: the current sandbox is kept if anything fails
+  chronos snapshots <name> [rm <tag>]
+
+  chronos version
 EOF
 }
 
@@ -84,16 +129,39 @@ case "$cmd" in
     echo "linked $target/chronos"
     case ":$PATH:" in *":$target:"*) ;; *) echo "add to your shell profile: export PATH=\"$target:\$PATH\"" ;; esac ;;
 
+  version)
+    echo "chronos $VERSION"
+    docker image inspect "$IMAGE" >/dev/null 2>&1 && \
+      echo "image $IMAGE: agent $(docker run --rm --entrypoint chronos-agent "$IMAGE" version)" || true ;;
+
   create)
     n="${1:-}"; need "$n"; shift
-    [ "${1:-}" = "--" ] && shift
+    extra=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --offline) extra+=(--network none); shift ;;
+        --) shift; break ;;
+        *) die "unknown option '$1' (docker args go after --)" ;;
+      esac
+    done
     exists "$n" && die "sandbox '$n' already exists"
     docker image inspect "$IMAGE" >/dev/null 2>&1 || "$0" build
-    mkdir -p "$STATE_DIR"; : > "$(args_file "$n")"
-    [ $# -gt 0 ] && printf '%s\n' "$@" > "$(args_file "$n")"
-    docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 "$@" "$IMAGE" >/dev/null
-    check_mounts "$n" "$@"
+    save_args "$n" ${extra[@]+"${extra[@]}"} "$@"
+    load_args "$n"
+    run_sandbox "$n" "$IMAGE" ${SAVED[@]+"${SAVED[@]}"} || { docker rm -f "$(ctr "$n")" >/dev/null 2>&1; die "create failed"; }
+    check_mounts "$n" ${SAVED[@]+"${SAVED[@]}"}
     echo "created $n — try: chronos shell $n" ;;
+
+  fork)
+    src="${1:-}"; t="${2:-}"; n="${3:-}"; need "$src"
+    [ -n "$t" ] && [ -n "$n" ] || die "usage: chronos fork <name> <tag> <new-name> [--offline]"
+    docker image inspect "$(snap "$src" "$t")" >/dev/null 2>&1 || die "no snapshot $src:$t"
+    exists "$n" && die "sandbox '$n' already exists"
+    load_args "$src"
+    [ "${4:-}" = "--offline" ] && SAVED+=(--network none)
+    save_args "$n" ${SAVED[@]+"${SAVED[@]}"}
+    run_sandbox "$n" "$(snap "$src" "$t")" ${SAVED[@]+"${SAVED[@]}"} || { docker rm -f "$(ctr "$n")" >/dev/null 2>&1; die "fork failed"; }
+    echo "forked $n from $src:$t at $(agent "$n" now | head -1)" ;;
 
   ls)
     docker ps -a --filter label=chronos=1 --format '{{.Names}}\t{{.Status}}' | sed 's/^chronos-//' ;;
@@ -108,14 +176,18 @@ case "$cmd" in
     docker exec "$(ctr "$n")" "$@" ;;
 
   destroy)
-    need "${1:-}"; docker rm -f "$(ctr "$1")" >/dev/null && rm -f "$(args_file "$1")" && echo "destroyed $1" ;;
+    need "${1:-}"
+    docker rm -f "$(ctr "$1")" >/dev/null 2>&1 || die "no sandbox '$1'"
+    rm -f "$(args_file "$1")"
+    echo "destroyed $1 (snapshots kept: chronos snapshots $1)" ;;
 
   service)
     n="${1:-}"; need "$n"; must_exist "$n"; shift
     sub="${1:-ls}"; shift || true
     case "$sub" in
       add)
-        svc="${1:-}"; start="${2:-}"; [ -n "$svc" ] && [ -n "$start" ] || die "usage: chronos service $n add <svc> \"<start>\" [--ready \"<check>\"]"
+        svc="${1:-}"; start="${2:-}"
+        [ -n "$svc" ] && [ -n "$start" ] || die "usage: chronos service $n add <svc> \"<start>\" [--ready \"<check>\"]"
         ready=""; [ "${3:-}" = "--ready" ] && ready="${4:-}"
         agent "$n" service-add "$svc" "$start" "$ready"
         agent "$n" services-wait ;;
@@ -136,45 +208,70 @@ case "$cmd" in
     sub="${1:-ls}"; shift || true
     c="$(ctr "$n")"
     case "$sub" in
-      add)   [ $# -gt 0 ] || die "usage: chronos cron $n add \"*/5 * * * * cmd\""
-             printf '%s\n' "$*" | docker exec -i "$c" sh -c 'cat >> /etc/chronos/crontab'
-             agent "$n" jobs ;;
-      ls)    agent "$n" jobs ;;
-      edit)  docker exec -it "$c" sh -c '${EDITOR:-vi} /etc/chronos/crontab' ;;
-      clear) docker exec "$c" sh -c "printf '# m h dom mon dow command\n' > /etc/chronos/crontab" ;;
+      add)      [ $# -gt 0 ] || die "usage: chronos cron $n add \"*/5 * * * * cmd\""
+                agent "$n" cron-add "$*"; agent "$n" jobs ;;
+      ls)       agent "$n" jobs ;;
+      remove|rm) [ -n "${1:-}" ] || die "usage: chronos cron $n remove <id>"; agent "$n" cron-remove "$1" ;;
+      validate) agent "$n" cron-validate ;;
+      edit)     docker exec -it "$c" sh -c '${EDITOR:-vi} /etc/chronos/crontab'; agent "$n" cron-validate ;;
+      clear)    docker exec "$c" sh -c "printf '# m h dom mon dow command\n' > /etc/chronos/crontab" ;;
       *) die "unknown cron command '$sub'" ;;
     esac ;;
 
   logs)
     n="${1:-}"; need "$n"; must_exist "$n"; shift
     case "${1:-}" in
-      -f) docker exec "$(ctr "$n")" tail -n 50 -F /var/log/chronos/jobs.log ;;
-      --failed) agent "$n" summary --failed ;;
+      -f)        docker exec "$(ctr "$n")" tail -n 50 -F /var/log/chronos/jobs.log ;;
+      --failed)  agent "$n" summary --failed ;;
       --summary) agent "$n" summary ;;
-      *) docker exec "$(ctr "$n")" cat /var/log/chronos/jobs.log ;;
+      --json)    agent "$n" logs-json ;;
+      "")        docker exec "$(ctr "$n")" cat /var/log/chronos/jobs.log ;;
+      *) die "unknown logs option '$1'" ;;
     esac ;;
 
   snapshot)
     n="${1:-}"; t="${2:-}"; need "$n"; [ -n "$t" ] || die "missing tag"; must_exist "$n"
     agent "$n" mark-snapshot
-    docker commit "$(ctr "$n")" "chronos-snap/$n:$t" >/dev/null
-    echo "snapshot $n:$t saved (clock at: $(agent "$n" now | head -1))" ;;
+    if ! docker commit "$(ctr "$n")" "$(snap "$n" "$t")" >/dev/null; then
+      agent "$n" unmark-snapshot; die "snapshot failed"
+    fi
+    agent "$n" unmark-snapshot
+    echo "snapshot $n:$t saved at $(agent "$n" now | head -1)" ;;
 
   restore)
     n="${1:-}"; t="${2:-}"; need "$n"; [ -n "$t" ] || die "missing tag"
-    docker image inspect "chronos-snap/$n:$t" >/dev/null 2>&1 || die "no snapshot $n:$t"
-    saved=()
-    if [ -f "$(args_file "$n")" ]; then
-      while IFS= read -r a; do saved+=("$a"); done < "$(args_file "$n")"
+    docker image inspect "$(snap "$n" "$t")" >/dev/null 2>&1 || die "no snapshot $n:$t"
+    load_args "$n"
+    prev="$(ctr "$n")-previous"
+    docker rm -f "$prev" >/dev/null 2>&1 || true
+    had_prev=0
+    if exists "$n"; then
+      # Keep the current sandbox until the restored one is up (stopped, so ports are free).
+      docker stop "$(ctr "$n")" >/dev/null
+      docker rename "$(ctr "$n")" "$prev"
+      had_prev=1
     fi
-    docker rm -f "$(ctr "$n")" >/dev/null 2>&1 || true
-    docker run -d --name "$(ctr "$n")" --hostname "$n" --label chronos=1 ${saved[@]+"${saved[@]}"} "chronos-snap/$n:$t" >/dev/null
-    agent "$n" services-wait
-    agent "$n" restore-time >/dev/null
-    echo "restored $n from $t at $(agent "$n" now | head -1) (same mounts; processes restarted)" ;;
+    if run_sandbox "$n" "$(snap "$n" "$t")" ${SAVED[@]+"${SAVED[@]}"}; then
+      [ $had_prev = 1 ] && docker rm -f "$prev" >/dev/null
+      echo "restored $n from $t at $(agent "$n" now | head -1)"
+    else
+      docker rm -f "$(ctr "$n")" >/dev/null 2>&1 || true
+      if [ $had_prev = 1 ]; then
+        docker rename "$prev" "$(ctr "$n")"
+        docker start "$(ctr "$n")" >/dev/null
+        die "restore failed; the previous sandbox was put back"
+      fi
+      die "restore failed"
+    fi ;;
 
   snapshots)
-    need "${1:-}"; docker images "chronos-snap/$1" --format '{{.Tag}}\t{{.CreatedSince}}' ;;
+    n="${1:-}"; need "$n"
+    if [ "${2:-}" = "rm" ]; then
+      [ -n "${3:-}" ] || die "usage: chronos snapshots $n rm <tag>"
+      docker rmi "$(snap "$n" "$3")" >/dev/null && echo "removed snapshot $n:$3"
+    else
+      docker images "chronos-snap/$n" --format '{{.Tag}}\t{{.CreatedSince}}'
+    fi ;;
 
   help|-h|--help) usage ;;
   *) usage; exit 1 ;;

@@ -9,7 +9,7 @@ ok()  { echo "  ok   $*"; }
 bad() { echo "  FAIL $*"; fail=1; }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$3', got '$2')"; fi; }
 
-trap '$C destroy $N >/dev/null 2>&1; $C destroy $N-t >/dev/null 2>&1' EXIT
+trap 'for x in $N $N-t $N-f $N-o; do $C destroy $x >/dev/null 2>&1; docker rm -f chronos-$x-previous >/dev/null 2>&1; done' EXIT
 $C build >/dev/null || { echo "build failed"; exit 1; }
 $C create $N >/dev/null
 
@@ -92,5 +92,84 @@ $C restore $N pg >/dev/null
 check "exact time after restore" "$($C exec $N -- date -u '+%F %H:%M')" "2027-06-01 12:00"
 check "pg back after restore" "$($C exec $N -- su postgres -c "psql -tAc 'select count(*) from ticks'")" "96"
 docker rmi "chronos-snap/$N:pg" >/dev/null 2>&1
+
+echo "7. the clock never moves backwards during advance"
+$C destroy $N >/dev/null 2>&1; $C create $N >/dev/null
+$C time $N set "2027-07-01 00:00:00" >/dev/null
+# job at 00:01 runs "long" (we fake it by pushing the clock 1h ahead); job at 00:02 must not pull it back
+$C cron $N add '1 0 * * * o=$(tr -d + < /chronos/clock); echo "+$((o+3600))" > /chronos/c.tmp; mv /chronos/c.tmp /chronos/clock' >/dev/null
+$C cron $N add '2 0 * * * date -u +%H:%M > /tmp/second' >/dev/null
+$C time $N set "2027-07-01 00:00:00" >/dev/null
+$C time $N advance 5m >/dev/null
+second=$($C exec $N -- cat /tmp/second)
+check "second job ran at or after the jump" "$([ "$second" \> "01:00" ] && echo yes || echo "no ($second)")" "yes"
+check "logged as late" "$($C logs $N | grep -c 'late: started')" "1"
+
+echo "8. invalid crons are rejected, and a bad line never blocks the others"
+$C cron $N clear
+check "add */0 rejected" "$($C cron $N add '*/0 * * * * echo x' >/dev/null 2>&1 && echo accepted || echo rejected)" "rejected"
+$C exec $N -- sh -c 'echo "61 * * * * echo bad" >> /etc/chronos/crontab'
+$C cron $N add '*/30 * * * * echo good >> /tmp/good' >/dev/null
+check "validate reports it" "$($C cron $N validate >/dev/null 2>&1 && echo ok || echo invalid)" "invalid"
+$C time $N set "2027-07-02 00:00:00" >/dev/null
+$C time $N advance 1d >/dev/null
+check "good job still ran" "$($C exec $N -- sh -c 'wc -l < /tmp/good')" "48"
+check "remove the bad line" "$($C cron $N remove 2 >/dev/null && $C cron $N validate | tail -1)" "crontab ok"
+
+echo "9. --stop-on-error and --until"
+$C cron $N clear
+$C cron $N add '0 * * * * test $(date -u +%H) != 05' >/dev/null
+$C time $N set "2027-07-10 00:00:00" >/dev/null
+$C time $N advance 1d --stop-on-error >/dev/null 2>&1; code=$?
+check "exit code 3" "$code" "3"
+check "stopped at 05:00" "$($C exec $N -- date -u +%H:%M)" "05:00"
+$C cron $N clear
+$C cron $N add '0 8 * * * touch /tmp/done' >/dev/null
+$C time $N set "2027-07-11 00:00:00" >/dev/null
+$C time $N advance 3d --until 'test -f /tmp/done' >/dev/null
+check "until stopped at 08:00" "$($C exec $N -- date -u '+%F %H:%M')" "2027-07-11 08:00"
+
+echo "10. leap year and a full simulated year"
+$C cron $N clear
+$C exec $N -- sh -c 'rm -f /tmp/days'
+$C cron $N add '@daily date -u +%F >> /tmp/days' >/dev/null
+$C time $N set "2028-02-28 00:00:00" >/dev/null
+$C time $N advance 2d >/dev/null
+check "feb 29 exists" "$($C exec $N -- sh -c 'tr "\n" " " < /tmp/days')" "2028-02-29 2028-03-01 "
+t0=$(date +%s); $C time $N advance 365d >/dev/null; took=$(( $(date +%s) - t0 ))
+check "365 days under 90s" "$([ $took -lt 90 ] && echo yes || echo "no (${took}s)")" "yes"
+check "json logs parse" "$($C logs $N --json | python3 -c 'import sys,json;[json.loads(l) for l in sys.stdin];print("ok")')" "ok"
+
+echo "11. services boot with the restored time, fork, and safe restore"
+$C destroy $N >/dev/null 2>&1; $C create $N -- -e CHRONOS_READY_TIMEOUT=5 >/dev/null
+$C exec $N -- touch /tmp/ok
+$C service $N add stamp 'date -u +%F > /tmp/started; exec sleep infinity' --ready 'test -f /tmp/ok' >/dev/null
+$C time $N set "2030-01-01 00:00:00" >/dev/null
+$C exec $N -- rm -f /tmp/started
+$C snapshot $N base >/dev/null
+sleep 2
+$C restore $N base >/dev/null
+check "service started at restored date" "$($C exec $N -- cat /tmp/started)" "2030-01-01"
+$C fork $N base $N-f >/dev/null
+$C exec $N-f -- touch /tmp/only-in-fork
+check "fork has the snapshot time" "$($C exec $N-f -- date -u +%F)" "2030-01-01"
+check "fork is independent" "$($C exec $N -- sh -c 'test -e /tmp/only-in-fork && echo shared || echo independent')" "independent"
+$C destroy $N-f >/dev/null
+$C exec $N -- rm /tmp/ok            # in this snapshot the service never gets ready
+$C snapshot $N broken >/dev/null
+$C exec $N -- sh -c 'touch /tmp/ok /tmp/after-snapshot'
+check "restore of a broken snapshot fails" "$($C restore $N broken >/dev/null 2>&1 && echo restored || echo failed)" "failed"
+check "previous sandbox kept" "$($C exec $N -- sh -c 'test -e /tmp/after-snapshot && echo kept || echo lost')" "kept"
+docker rmi "chronos-snap/$N:base" "chronos-snap/$N:broken" >/dev/null 2>&1
+
+echo "12. --offline and concurrent advances"
+$C create $N-o --offline >/dev/null
+check "only loopback" "$($C exec $N-o -- ls /sys/class/net)" "lo"
+$C destroy $N-o >/dev/null
+$C cron $N add '*/10 * * * * echo t >> /tmp/conc' >/dev/null
+$C time $N set "2031-01-01 00:00:00" >/dev/null
+$C time $N advance 1h >/dev/null & $C time $N advance 1h >/dev/null & wait
+check "two 1h advances add up" "$($C exec $N -- date -u +%H:%M)" "02:00"
+check "12 runs, none twice" "$($C exec $N -- sh -c 'wc -l < /tmp/conc')" "12"
 
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

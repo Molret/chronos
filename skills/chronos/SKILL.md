@@ -1,11 +1,11 @@
 ---
 name: chronos
-description: Test anything time-dependent (crons, syncs, expirations, retries, backlogs) in minutes instead of days, using chronos sandboxes with a controllable virtual clock. Use when you need to verify how code behaves after hours, days or weeks of operation.
+description: Test anything time-dependent (crons, syncs, expirations, retries, backlogs) in minutes instead of days, using chronos sandboxes with a controllable virtual clock. Use when you need to verify how code behaves after hours, days or weeks of operation, or to compare a fix against the original under the same simulated time.
 ---
 
 # chronos
 
-chronos gives you Linux sandboxes (Docker, Debian) where you own the clock. Everything inside sees the virtual time: `date`, Python, Node, Postgres, shell scripts. `advance` replays every cron minute in between, so a `*/15` job runs exactly 96 times per simulated day.
+chronos gives you Linux sandboxes (Docker, Debian) where you own the clock. Everything inside sees the virtual time: `date`, Python, Node, Postgres, shell scripts. `advance` replays every cron minute in between, so a `*/15` job runs exactly 96 times per simulated day. A full year with a daily job takes about a second.
 
 Use it to turn "this might break after a few days" into "I simulated 7 days, reproduced it N times, fixed it, and it no longer happens".
 
@@ -20,6 +20,7 @@ command -v chronos || {
   export PATH="$HOME/.local/bin:$PATH"
 }
 chronos build
+chronos version
 ```
 
 If `chronos build` fails because Docker isn't running, tell the user. Don't try to work around it.
@@ -27,19 +28,34 @@ If `chronos build` fails because Docker isn't running, tell the user. Don't try 
 ## Core workflow
 
 ```bash
-chronos create exp -- -v "$PWD:/work"           # mount the project at /work (must be under $HOME on Colima)
+chronos create exp -- -v "$PWD:/work"           # mount under $HOME on Colima; create warns if the mount is empty
 chronos exec exp -- sh -c 'cd /work && <install deps>'
-chronos service exp add db "<start cmd>" --ready "<check cmd>"   # long-running services
-chronos cron exp add "*/15 * * * * cd /work && <sync command>"
+chronos service exp add db "<start cmd>" --ready "<check cmd>"
+chronos cron exp add "*/15 * * * * cd /work && <sync command>"   # rejected if invalid
 chronos time exp set "2027-01-01 00:00:00"      # UTC; set it right before the snapshot
-chronos snapshot exp baseline                   # saves files, crons, services and the exact time
-chronos time exp advance 7d                     # replays every due cron run, in order
-chronos logs exp --summary                      # runs per exit code; --failed shows only failures
+chronos snapshot exp baseline                   # files, crons, services and the exact time
+chronos time exp advance 7d --stop-on-error     # exit code 3 = a job failed; the clock stays there
+chronos logs exp --summary                      # runs per exit code
+chronos logs exp --json                         # one JSON object per run: at, started, job, cmd, exit, seconds, output
 chronos exec exp -- <query the resulting state>
 chronos destroy exp                             # always clean up
 ```
 
-To compare a fix against the original: `chronos restore exp baseline` (same mounts, exact time, services restarted and ready), apply the change, run the same `advance`, then compare the summaries and the state.
+## Comparing a fix against the original
+
+Fork both sandboxes from the same snapshot, so they start from the same files, data and instant:
+
+```bash
+chronos fork exp baseline exp-fix               # same files, data, crons, services and time
+chronos exec exp-fix -- <apply the fix>
+chronos time exp advance 7d
+chronos time exp-fix advance 7d
+chronos logs exp --summary; chronos logs exp-fix --summary
+chronos exec exp -- <query>; chronos exec exp-fix -- <same query>
+chronos destroy exp-fix
+```
+
+Mounted folders are shared between forks. Apply the fix inside the sandbox (or copy the project into it) instead of editing the shared mount.
 
 ## Postgres
 
@@ -50,35 +66,39 @@ chronos service exp add pg 'pg_ctlcluster $(ls /etc/postgresql) main start' \
 chronos exec exp -- su postgres -c "psql -c 'select now()'"   # virtual time
 ```
 
-Start services with `chronos service add`, not with `chronos exec -- ... &`: services are restarted after `restore`, and chronos waits until `--ready` passes before returning.
+Ignore `could not change directory to "/root"` from `su postgres`; it's harmless.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `chronos create <n> [-- docker args]` | New sandbox. Pass `-v`, `-p` or `-e` after `--` |
-| `chronos exec <n> -- <cmd>` | Run a command inside |
-| `chronos shell <n>` | Interactive bash (humans only) |
-| `chronos time <n> now` | Current virtual time and offset |
+| `chronos create <n> [--offline] [-- docker args]` | New sandbox. `--offline`: no network at all |
+| `chronos fork <n> <tag> <new> [--offline]` | New sandbox from a snapshot |
+| `chronos exec <n> -- <cmd>` | Run a command inside; returns its exit code |
+| `chronos time <n> now [--json]` | Current virtual time |
 | `chronos time <n> set "<YYYY-MM-DD HH:MM:SS>"` | Jump to a date, without running crons in between |
-| `chronos time <n> advance <dur>` | Move forward and run every due cron minute (`90s`, `15m`, `24h`, `7d`, `1d12h`) |
-| `chronos time <n> advance <dur> --skip` | Move forward without running crons |
+| `chronos time <n> advance <dur> [--stop-on-error] [--until "<cmd>"] [--skip]` | Move forward running every due cron minute (`90s`, `15m`, `24h`, `7d`, `1d12h`) |
 | `chronos time <n> rewind <dur>` / `reset` | Move back, or return to real time |
-| `chronos cron <n> add "<5-field spec> <cmd>"` | Add a job. `@daily` and `@hourly` work |
-| `chronos cron <n> ls` / `clear` | List or remove jobs |
-| `chronos service <n> add <svc> "<start>" [--ready "<check>"]` | Long-running service, restarted after `restore` |
-| `chronos logs <n> [-f\|--failed\|--summary]` | Job log with virtual timestamps, failures only, or counts per exit code |
-| `chronos snapshot <n> <tag>` / `restore <n> <tag>` | Save or restore files, exact time and services, with the same mounts |
-| `chronos destroy <n>` | Delete the sandbox |
+| `chronos cron <n> add "<5-field spec> <cmd>"` | Add a job; `@daily` and `@hourly` work |
+| `chronos cron <n> ls` / `remove <id>` / `validate` / `clear` | Manage jobs (ids come from `ls`) |
+| `chronos service <n> add <svc> "<start>" [--ready "<check>"]` | Long-running service, restarted after `restore`/`fork` |
+| `chronos logs <n> [-f\|--failed\|--summary\|--json]` | Job log with virtual timestamps |
+| `chronos snapshot <n> <tag>` / `restore <n> <tag>` | Save, or safely go back to, files, crons, services and the exact time |
+| `chronos snapshots <n> [rm <tag>]` | List or delete snapshots |
+| `chronos destroy <n>` | Delete the sandbox (snapshots stay) |
 
 ## Rules
 
-- **Files you write inside a mount live on the host**, not in the snapshot. A restore doesn't bring back their previous content. Keep experiment state inside the sandbox (or in the database).
-- **Never load changes before `--ready` passes.** `chronos service add` and `chronos restore` already wait for it.
-- **Prefer `restore` over `rewind`** to go back in time. The monotonic clock jumps too, and going backwards can stretch pending sleeps.
-- **Real time cost:** jobs run sequentially during `advance`, so the real time is runs × job duration. Estimate it before advancing 30 days with a slow job. Per-job timeout: `-e CHRONOS_JOB_TIMEOUT=<s>` on `create` (default 300).
-- **Outside the virtual clock:**
-  - External APIs live in real time. Mock or stub them, and never point a sandbox at production credentials or databases.
-  - Static binaries (Go, musl/Alpine) don't see the virtual clock.
-- **Report evidence, not guesses:** simulated span, number of runs, failures from `chronos logs`, and the state you queried at the end.
-- **Clean up:** `chronos destroy` every sandbox you created, unless the user asked to keep it.
+- **Start long-running processes with `chronos service add`,** not with `exec ... &`. Services restart after `restore` and `fork`, and chronos waits for `--ready` before returning. Never load changes before that.
+- **Isolate from production.**
+  - Never mount production credentials or point a sandbox at production databases or APIs.
+  - Use `--offline` when the experiment doesn't need the network: install what you need, snapshot, then `fork <n> <tag> <new> --offline`.
+  - External APIs live in real time. Mock or stub them.
+- **Late runs are flagged.** If a job runs longer than the gap to the next scheduled minute, the next jobs run late (the clock never goes backwards). Check `late` in the logs and the `started` field in JSON before drawing conclusions about timing.
+- **Prefer `restore` over `rewind`** to go back in time.
+- **Estimate the real cost first.** Jobs run one after another, so the real time is roughly runs × job duration. Timeouts, set with `-e` on `create`: `CHRONOS_JOB_TIMEOUT` (300 s), `CHRONOS_READY_TIMEOUT` (120 s).
+- **Static binaries** (Go, musl/Alpine) don't see the virtual clock.
+- **Report evidence, not guesses.**
+  - Report the simulated span, the number of runs and the failures (`logs --summary` / `--json`), and the state you queried at the end.
+  - Say if any run was `late`.
+- **Clean up:** `chronos destroy` every sandbox you created, and `chronos snapshots <n> rm <tag>` the snapshots you don't need, unless the user asked to keep them.
