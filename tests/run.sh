@@ -77,13 +77,13 @@ $C create $N >/dev/null
 $C exec $N -- sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql >/dev/null 2>&1'
 $C service $N add pg 'pg_ctlcluster $(ls /etc/postgresql) main start' --ready "su postgres -c 'psql -tAc \"select 1\"'" >/dev/null
 $C time $N set "2027-05-10 00:00:00" >/dev/null
-$C exec $N -- su postgres -c "psql -qc 'create table ticks(at timestamptz)'"
+$C exec $N -- su postgres -c "psql -qc 'create table ticks(ts timestamptz)'"
 check "pg now()" "$($C exec $N -- su postgres -c "psql -tAc 'select now()::date'")" "2027-05-10"
 $C cron $N add "*/15 * * * * su postgres -c \"psql -qc 'insert into ticks values (now())'\"" >/dev/null
 $C time $N set "2027-05-10 00:00:00" >/dev/null
 $C time $N advance 1d >/dev/null
 check "pg rows" "$($C exec $N -- su postgres -c "psql -tAc 'select count(*) from ticks'")" "96"
-check "pg last" "$($C exec $N -- su postgres -c "psql -tAc \"select to_char(max(at) at time zone 'UTC','YYYY-MM-DD HH24:MI')\"")" "2027-05-11 00:00"
+check "pg last" "$($C exec $N -- su postgres -c "psql -tAc \"select to_char(max(ts) at time zone 'UTC','YYYY-MM-DD HH24:MI')\"")" "2027-05-11 00:00"
 check "summary" "$($C logs $N --summary)" "runs: 96  exit=0: 96"
 $C time $N set "2027-06-01 12:00:00" >/dev/null
 $C snapshot $N pg >/dev/null
