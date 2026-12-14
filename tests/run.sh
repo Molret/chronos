@@ -97,7 +97,7 @@ echo "7. the clock never moves backwards during advance"
 $C destroy $N >/dev/null 2>&1; $C create $N >/dev/null
 $C time $N set "2027-07-01 00:00:00" >/dev/null
 # job at 00:01 runs "long" (we fake it by pushing the clock 1h ahead); job at 00:02 must not pull it back
-$C cron $N add '1 0 * * * o=$(tr -d + < /chronos/clock); echo "+$((o+3600))" > /chronos/c.tmp; mv /chronos/c.tmp /chronos/clock' >/dev/null
+$C cron $N add '1 0 * * * awk "{printf \"%+.6f\\n\", \$1 + 3600}" /chronos/clock > /chronos/c.tmp && mv /chronos/c.tmp /chronos/clock' >/dev/null
 $C cron $N add '2 0 * * * date -u +%H:%M > /tmp/second' >/dev/null
 $C time $N set "2027-07-01 00:00:00" >/dev/null
 $C time $N advance 5m >/dev/null
